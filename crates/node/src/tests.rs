@@ -26,7 +26,7 @@ use chibi_core::wire::Transaction;
 use crate::disk::{Disk, History, read_state};
 use crate::fixture::{Fault, Fixture, FixturePeers, LIAR, Log};
 use crate::follow::HISTORY_BUDGET;
-use crate::network::{MAINNET_ENS_RESOLVER, Token};
+use crate::network::{MAINNET_ENS_RESOLVER, NetworkSpec, Token};
 use crate::node::{
     BlockSel, ContractSnapshot, Follower, Held, Node, NodeError, SEED_RETRY, Stepped,
     TrackedContract, Watchlist, read_snapshot,
@@ -1977,6 +1977,60 @@ async fn a_reverting_resolver_gives_no_name_and_seeding_still_completes() {
             Key::Slot(PROXY, mapping_slot(ALICE)),
         ])
     );
+
+    let proofs = fixture.log().proofs;
+    assert_eq!(follower.step().await.unwrap(), Stepped::Current);
+    assert_eq!(fixture.log().proofs, proofs, "seeding is no longer due");
+}
+
+#[tokio::test]
+async fn a_network_without_ens_seeds_and_snapshots_without_probing_a_resolver() {
+    let mut accounts = token_accounts(250);
+    accounts.push((
+        MAINNET_ENS_RESOLVER,
+        WorldAccount::contract(reverse_resolver_code(ALICE, b"alice.eth")),
+    ));
+    let fixture = Fixture::genesis(accounts);
+    let dir = tempfile::tempdir().unwrap();
+    let spec = NetworkSpec {
+        ens_resolver: None,
+        ..Fixture::spec(TOKENS)
+    };
+    let (node, mut follower) = Node::with_parts(
+        spec,
+        fixture.peers(),
+        fixture.heads(),
+        Disk::open(dir.path()).unwrap(),
+        &watchlist(&[ALICE]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(follower.step().await.unwrap(), Stepped::Current);
+
+    let holding = &node.status().snapshot.holdings[0];
+    assert_eq!(holding.name, None);
+    assert_eq!(holding.balance, Some(eth(2)));
+    assert_eq!(
+        holding.tokens,
+        vec![("TKN".to_owned(), Some(U256::from(250)))]
+    );
+    assert_eq!(
+        node.working().0,
+        BTreeSet::from([
+            Key::Account(ALICE),
+            Key::Account(PROXY),
+            Key::Account(IMPL),
+            Key::Slot(PROXY, impl_slot()),
+            Key::Slot(PROXY, mapping_slot(ALICE)),
+        ])
+    );
+    assert!(
+        !fixture
+            .log()
+            .accounts
+            .contains(&keccak256(MAINNET_ENS_RESOLVER))
+    );
+    assert!(node.health().seeded);
 
     let proofs = fixture.log().proofs;
     assert_eq!(follower.step().await.unwrap(), Stepped::Current);

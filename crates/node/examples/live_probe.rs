@@ -1,19 +1,21 @@
-//! Live check of the beacon and devp2p adapters against Sepolia.
+//! Live check of the beacon and devp2p adapters against a supported network (Sepolia by default).
 //!
 //! Syncs helios in a temporary directory from a community checkpoint, takes its newest attested
 //! block hash, fetches that header over devp2p and checks its hash, then fetches raw single-key
-//! snap replies for the deposit contract's account and one USDC proxy slot, and the header's
-//! BAL. Proof verification is chibi-core's job; this shows the raw replies are well-formed and
-//! keyed correctly.
+//! snap replies for the deposit contract's account and a storage slot (USDC's proxy admin slot
+//! when USDC is in the registry, else slot 0 of the deposit contract), and the header's BAL.
+//! Proof verification is chibi-core's job; this shows the raw replies are well-formed and keyed
+//! correctly.
 //!
-//! Run with `cargo run -p chibi-node --example live_probe`. `RUST_LOG` overrides the log filter.
+//! Run with `cargo run -p chibi-node --example live_probe -- [sepolia|hoodi|mainnet]` (or set
+//! `CHIBI_NETWORK`). `RUST_LOG` overrides the log filter.
 
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alloy_primitives::{Address, B256, address, b256, keccak256};
+use alloy_primitives::{B256, b256, keccak256};
 use chibi_core::state::Store;
 use chibi_core::verify;
 use chibi_core::wire::{AccountRangeRequest, StorageRangeRequest};
@@ -26,10 +28,6 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use url::Url;
 
-const DEPOSIT_CONTRACT: Address = address!("0x7f02C3E3c98b133055B8B348B2Ac625669Ed295D");
-const DEPOSIT_CONTRACT_KEY: B256 =
-    b256!("0xe745f3e97d33e9831bb765e53aca0f4ee529a7520b2db85c0ad7ca05bba40d9b");
-const USDC: Address = address!("0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238");
 /// `keccak256("org.zeppelinos.proxy.admin")`, the admin slot of USDC's proxy.
 const PROXY_ADMIN_SLOT: B256 =
     b256!("0x10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b");
@@ -46,10 +44,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .init();
 
-    let spec = Network::Sepolia.spec();
+    let network: Network = match std::env::args()
+        .nth(1)
+        .or_else(|| std::env::var("CHIBI_NETWORK").ok())
+    {
+        Some(name) => name.parse()?,
+        None => Network::Sepolia,
+    };
+    let spec = network.spec();
     let data_dir = tempfile::tempdir()?;
     let checkpoint = community_checkpoint(&spec).await?;
-    info!(%checkpoint, "community checkpoint");
+    info!(network = %spec.network, %checkpoint, "community checkpoint");
 
     let (heads_tx, mut heads) = Heads::channel();
     let config = BeaconConfig {
@@ -101,10 +106,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "header verified against the light client",
     );
 
-    let key = keccak256(DEPOSIT_CONTRACT);
-    if key != DEPOSIT_CONTRACT_KEY {
-        return Err("deposit contract hashes to an unexpected key".into());
-    }
+    let deposit_contract = spec
+        .chain
+        .deposit_contract
+        .ok_or("network chain spec has no deposit contract")?
+        .address;
+    let key = keccak256(deposit_contract);
     let account = net
         .account_range(AccountRangeRequest {
             root: state_root,
@@ -125,11 +132,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "deposit contract account reply",
     );
 
+    let (storage_target, storage_slot, storage_label) = match spec.token("USDC") {
+        Some(usdc) => (
+            usdc.address,
+            PROXY_ADMIN_SLOT,
+            "USDC proxy admin slot reply",
+        ),
+        None => (
+            deposit_contract,
+            B256::ZERO,
+            "deposit contract slot 0 reply",
+        ),
+    };
     let storage = net
         .storage_range(StorageRangeRequest {
             root: state_root,
-            account: keccak256(USDC),
-            slot: keccak256(PROXY_ADMIN_SLOT),
+            account: keccak256(storage_target),
+            slot: keccak256(storage_slot),
         })
         .await?;
     if storage.value.slots.is_empty() && storage.value.proof.is_empty() {
@@ -139,7 +158,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         peer = %storage.peer.0,
         slots = ?storage.value.slots,
         proof_nodes = storage.value.proof.len(),
-        "USDC proxy admin slot reply",
+        "{storage_label}",
     );
 
     match net.block_access_lists(vec![header.hash()]).await {

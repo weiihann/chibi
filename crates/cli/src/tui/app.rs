@@ -19,7 +19,7 @@ use crate::tui::wallet::{self, SECRET_BYTES, Secret};
 /// Heads a sent transfer may stay pending before the screen says it is still pending.
 pub const STILL_PENDING_HEADS: u64 = 10;
 
-/// Shown on Review instead of signing on any network but Sepolia.
+/// Shown on Review instead of signing on mainnet.
 pub const MAINNET_REFUSED: &str = "sending on mainnet is not enabled yet";
 
 /// Why nothing is sent while no state peer is connected.
@@ -608,6 +608,8 @@ pub struct App {
     pub network: Network,
     /// Its block explorer.
     pub explorer: Explorer,
+    /// Its ENS UniversalResolver, or `None` on networks without ENS.
+    pub ens_resolver: Option<Address>,
     /// Its chain id.
     pub chain_id: u64,
     /// The network's registry tokens.
@@ -680,10 +682,12 @@ pub struct App {
 impl App {
     /// The Unlock screen for `network`.
     pub fn new(network: Network, chain_id: u64, registry: &'static [Token], logs: bool) -> Self {
+        let spec = network.spec();
         Self {
             screen: Screen::Unlock,
             network,
-            explorer: network.spec().explorer,
+            explorer: spec.explorer,
+            ens_resolver: spec.ens_resolver,
             chain_id,
             registry,
             frame: 0,
@@ -1153,6 +1157,14 @@ impl App {
         if self.screen != Screen::Ready {
             return None;
         }
+        if self.ens_resolver.is_none() {
+            self.form.resolution = Some((
+                name,
+                self.last_request,
+                Resolution::Failed(self.ens_unavailable()),
+            ));
+            return None;
+        }
         if let Some((asked, _, resolution)) = &self.form.resolution
             && *asked == name
         {
@@ -1198,15 +1210,27 @@ impl App {
             .map(|(_, _, resolution)| resolution)
     }
 
+    /// Why an ENS name cannot be resolved on this network.
+    fn ens_unavailable(&self) -> String {
+        format!("ENS is not deployed on {}", self.network)
+    }
+
     /// The address the recipient field sends to, with the reason there is none yet.
     fn recipient(&self) -> Result<Address, String> {
         match parse_recipient(&self.form.to)? {
             Recipient::Address(address) => Ok(address),
-            Recipient::Name(name) => match self.resolution() {
-                Some(Resolution::Resolved(address)) => Ok(*address),
-                Some(Resolution::Failed(reason)) => Err(reason.clone()),
-                Some(Resolution::Pending) | None => Err(format!("waiting for {name} to resolve")),
-            },
+            Recipient::Name(name) => {
+                if self.ens_resolver.is_none() {
+                    return Err(self.ens_unavailable());
+                }
+                match self.resolution() {
+                    Some(Resolution::Resolved(address)) => Ok(*address),
+                    Some(Resolution::Failed(reason)) => Err(reason.clone()),
+                    Some(Resolution::Pending) | None => {
+                        Err(format!("waiting for {name} to resolve"))
+                    }
+                }
+            }
         }
     }
 
@@ -1864,7 +1888,7 @@ impl App {
             draft: quoted.draft,
             name,
             fee: quoted.fee,
-            refused: (self.network != Network::Sepolia).then_some(MAINNET_REFUSED),
+            refused: (self.network == Network::Mainnet).then_some(MAINNET_REFUSED),
         });
         self.screen = Screen::Review;
     }
@@ -2529,6 +2553,68 @@ mod tests {
         );
         assert_eq!(press(&mut app, KeyCode::Char('y')), None);
         assert_eq!(app.screen, Screen::Review);
+    }
+
+    #[test]
+    fn hoodi_allows_sending_after_review() {
+        let mut app = ready(Network::Hoodi);
+        submit(&mut app, "1", BOB, Ok(FEE));
+        let draft = Draft {
+            asset: Asset::Eth,
+            to: parse_address(BOB).unwrap(),
+            amount: eth(1_000),
+        };
+        assert_eq!(app.screen, Screen::Review);
+        assert_eq!(
+            app.review,
+            Some(Review {
+                draft,
+                name: None,
+                fee: FEE,
+                refused: None,
+            })
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Char('y')),
+            Some(Action::Send(draft, FEE))
+        );
+        assert_eq!(app.screen, Screen::Sending);
+    }
+
+    #[test]
+    fn hoodi_refuses_an_ens_recipient_without_asking_the_node() {
+        let mut app = ready(Network::Hoodi);
+        typed(&mut app, "1");
+        press(&mut app, KeyCode::Down);
+        typed(&mut app, "alice.eth");
+        assert_eq!(app.resolve_request(), None);
+        assert_eq!(
+            app.resolution(),
+            Some(&Resolution::Failed(
+                "ENS is not deployed on hoodi".to_owned()
+            ))
+        );
+        assert_eq!(app.estimate_request(), None);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            (app.screen, errors(&app)),
+            (
+                Screen::Ready,
+                [None, Some("ENS is not deployed on hoodi"), None]
+            )
+        );
+        app.health(101, 1);
+        assert_eq!(app.resolve_request(), None);
+
+        let mut direct = ready(Network::Hoodi);
+        submit(&mut direct, "1", "alice.eth", Ok(FEE));
+        assert_eq!(
+            (direct.screen, errors(&direct)),
+            (
+                Screen::Ready,
+                [None, Some("ENS is not deployed on hoodi"), None]
+            )
+        );
     }
 
     fn errors(app: &App) -> [Option<&str>; 3] {

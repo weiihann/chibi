@@ -684,6 +684,14 @@ mod tests {
                 data_dir: None,
             })
         ));
+        let cli = Cli::try_parse_from(["chibi", "status", "--network", "hoodi"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Status(Target {
+                network: Some(Network::Hoodi),
+                data_dir: None,
+            })
+        ));
     }
 
     #[test]

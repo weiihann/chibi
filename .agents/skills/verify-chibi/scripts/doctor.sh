@@ -9,6 +9,7 @@ run_dir=${1:?usage: doctor.sh RUN_DIR}
 . "$run_dir/meta.env"
 case $NETWORK in
     sepolia) expect_chain=0xaa36a7; oracle=${ORACLE:-https://ethereum-sepolia-rpc.publicnode.com} ;;
+    hoodi) expect_chain=0x88bb0; oracle=${ORACLE:-https://ethereum-hoodi-rpc.publicnode.com} ;;
     mainnet) expect_chain=0x1; oracle=${ORACLE:-https://ethereum-rpc.publicnode.com} ;;
     *) echo "FAIL unknown network $NETWORK"; exit 1 ;;
 esac

@@ -533,7 +533,7 @@ impl Ui<'_> {
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut frames = tokio::time::interval(CAT_FRAME);
         frames.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let resolver = self.app.network.spec().ens_resolver;
+        let resolver = self.app.ens_resolver;
         let ui: eyre::Result<eyre::Result<()>> = async {
             loop {
                 self.draw()?;
@@ -637,7 +637,9 @@ impl Ui<'_> {
                 let Session::Wallet(signer) = &session else {
                     continue;
                 };
-                if let (Some(node), Some((name, id))) = (&node, self.app.resolve_request()) {
+                if let (Some(node), Some(resolver), Some((name, id))) =
+                    (&node, resolver, self.app.resolve_request())
+                {
                     let node = node.clone();
                     let from = signer.address();
                     tasks.spawn(async move {

@@ -6,8 +6,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use alloy_primitives::{Address, BlockNumber, TxHash, address};
-use reth_chainspec::{ChainSpec, MAINNET, SEPOLIA, mainnet, sepolia};
-use reth_network_peers::{NodeRecord, mainnet_nodes, parse_nodes, sepolia_nodes};
+use reth_chainspec::{ChainSpec, HOODI, MAINNET, SEPOLIA, hoodi, mainnet, sepolia};
+use reth_network_peers::{NodeRecord, hoodi_nodes, mainnet_nodes, parse_nodes, sepolia_nodes};
 use serde::{Deserialize, Serialize};
 
 /// Sepolia peers seen serving snap/2 by a 12-minute census on 2026-10-05 (all Nethermind,
@@ -20,8 +20,16 @@ const SEPOLIA_SNAP_PEERS: [&str; 4] = [
     "enode://f94e4fb5e306d643b0be79cc5fb46d82b975277810a119d82df29767a04b4e9547d52ab36cd1d8b8969a63e41861cc1c25459c9ce3890559d6f1100d1796757a@35.231.59.139:30303",
 ];
 
+/// Hoodi checkpointz services from <https://eth-clients.github.io/checkpoint-sync-endpoints/#hoodi>,
+/// used directly because helios's community checkpoint directory omits Hoodi.
+const HOODI_CHECKPOINTS: &[&str] = &[
+    "https://checkpoint-sync.hoodi.ethpandaops.io",
+    "https://hoodi.checkpoint.sigp.io",
+    "https://hoodi-checkpoint-sync.stakely.io",
+];
+
 /// Seconds per slot on every supported network.
-const SLOT_SECONDS: u64 = 12;
+pub(crate) const SLOT_SECONDS: u64 = 12;
 
 /// ENS's UniversalResolver on Sepolia, where it fronts ENSv2.
 const SEPOLIA_ENS_RESOLVER: Address = address!("0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe");
@@ -37,18 +45,21 @@ pub enum Network {
     /// The Sepolia testnet.
     #[default]
     Sepolia,
+    /// The Hoodi testnet.
+    Hoodi,
     /// Ethereum mainnet.
     Mainnet,
 }
 
 impl Network {
     /// Every supported network.
-    pub const ALL: [Self; 2] = [Self::Sepolia, Self::Mainnet];
+    pub const ALL: [Self; 3] = [Self::Sepolia, Self::Hoodi, Self::Mainnet];
 
     /// The lowercase name used in configuration.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Sepolia => "sepolia",
+            Self::Hoodi => "hoodi",
             Self::Mainnet => "mainnet",
         }
     }
@@ -61,14 +72,31 @@ impl Network {
                 chain: Arc::clone(&SEPOLIA),
                 helios: helios_ethereum::config::networks::Network::Sepolia,
                 default_beacon: "https://lodestar-sepolia.chainsafe.io",
+                checkpoints: Checkpoints::Community,
                 boot_nodes: sepolia_nodes(),
                 state_peers: parse_nodes(SEPOLIA_SNAP_PEERS),
                 tokens: SEPOLIA_TOKENS,
-                ens_resolver: SEPOLIA_ENS_RESOLVER,
+                ens_resolver: Some(SEPOLIA_ENS_RESOLVER),
                 explorer: Explorer("https://sepolia.etherscan.io"),
                 clock: BlockClock {
                     number: sepolia::SEPOLIA_OSAKA_BLOCK,
                     timestamp: sepolia::SEPOLIA_OSAKA_TIMESTAMP,
+                },
+            },
+            Self::Hoodi => NetworkSpec {
+                network: self,
+                chain: Arc::clone(&HOODI),
+                helios: helios_ethereum::config::networks::Network::Hoodi,
+                default_beacon: "https://lodestar-hoodi.chainsafe.io",
+                checkpoints: Checkpoints::Services(HOODI_CHECKPOINTS),
+                boot_nodes: hoodi_nodes(),
+                state_peers: Vec::new(),
+                tokens: &[],
+                ens_resolver: None,
+                explorer: Explorer("https://hoodi.etherscan.io"),
+                clock: BlockClock {
+                    number: hoodi::HOODI_OSAKA_BLOCK,
+                    timestamp: hoodi::HOODI_OSAKA_TIMESTAMP,
                 },
             },
             Self::Mainnet => NetworkSpec {
@@ -76,10 +104,11 @@ impl Network {
                 chain: Arc::clone(&MAINNET),
                 helios: helios_ethereum::config::networks::Network::Mainnet,
                 default_beacon: "https://ethereum-beacon-api.publicnode.com",
+                checkpoints: Checkpoints::Community,
                 boot_nodes: mainnet_nodes(),
                 state_peers: Vec::new(),
                 tokens: MAINNET_TOKENS,
-                ens_resolver: MAINNET_ENS_RESOLVER,
+                ens_resolver: Some(MAINNET_ENS_RESOLVER),
                 explorer: Explorer("https://etherscan.io"),
                 clock: BlockClock {
                     number: mainnet::MAINNET_OSAKA_BLOCK,
@@ -107,10 +136,20 @@ impl FromStr for Network {
     }
 }
 
-/// A network name that is not `sepolia` or `mainnet`.
+/// A network name not in [`Network::ALL`].
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[error("unknown network {0:?}; expected sepolia or mainnet")]
+#[error("unknown network {0:?}; expected sepolia, hoodi or mainnet")]
 pub struct UnknownNetwork(pub String);
+
+/// Where chibi fetches a first-run weak-subjectivity checkpoint for a network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checkpoints {
+    /// The community-maintained checkpoint-sync directory helios fetches.
+    Community,
+    /// Fixed checkpointz service base URLs, queried directly for the majority root of the
+    /// newest epoch.
+    Services(&'static [&'static str]),
+}
 
 /// Everything chibi knows about one network.
 #[derive(Clone, Debug)]
@@ -125,6 +164,8 @@ pub struct NetworkSpec {
     /// Default beacon REST endpoint. It can stall the light client but cannot make it accept a
     /// wrong header.
     pub default_beacon: &'static str,
+    /// Where a first run fetches a weak-subjectivity checkpoint when none is saved or passed.
+    pub checkpoints: Checkpoints,
     /// devp2p boot nodes.
     pub boot_nodes: Vec<NodeRecord>,
     /// Known state peers (snap), dialed as static peers at start because discovery can take
@@ -133,8 +174,9 @@ pub struct NetworkSpec {
     /// Tokens chibi knows on this network. Every one is pinned for each watched address.
     pub tokens: &'static [Token],
     /// ENS's UniversalResolver, whose `reverse` gives each watched address's primary name
-    /// after checking that the name resolves back to the address.
-    pub ens_resolver: Address,
+    /// after checking that the name resolves back to the address. `None` on networks without
+    /// ENS.
+    pub ens_resolver: Option<Address>,
     /// The block explorer chibi links sent transactions to. chibi never contacts it.
     pub explorer: Explorer,
     /// A block with a known number and timestamp, for estimating the head from the wall clock.
@@ -384,6 +426,21 @@ mod tests {
     }
 
     #[test]
+    fn hoodi_parses_with_its_chain_id_and_expected_defaults() {
+        let network: Network = "hoodi".parse().unwrap();
+        assert_eq!(network, Network::Hoodi);
+        let spec = network.spec();
+        assert_eq!(spec.chain_id(), 560_048);
+        assert_eq!(spec.ens_resolver, None);
+        assert!(spec.tokens.is_empty());
+        assert!(spec.state_peers.is_empty());
+        assert_eq!(
+            UnknownNetwork("goerli".to_owned()).to_string(),
+            "unknown network \"goerli\"; expected sepolia, hoodi or mainnet"
+        );
+    }
+
+    #[test]
     fn explorer_pages_a_transaction_by_its_lowercase_hash() {
         let hash = alloy_primitives::b256!(
             "0xB7F9B94255DE07145C869C658B4A1B7F6FCFE3E155C56B031E7A2254C5F286E5"
@@ -391,6 +448,10 @@ mod tests {
         assert_eq!(
             Network::Sepolia.spec().explorer.tx_url(hash),
             "https://sepolia.etherscan.io/tx/0xb7f9b94255de07145c869c658b4a1b7f6fcfe3e155c56b031e7a2254c5f286e5"
+        );
+        assert_eq!(
+            Network::Hoodi.spec().explorer.tx_url(hash),
+            "https://hoodi.etherscan.io/tx/0xb7f9b94255de07145c869c658b4a1b7f6fcfe3e155c56b031e7a2254c5f286e5"
         );
         assert_eq!(
             Network::Mainnet.spec().explorer.tx_url(hash),
@@ -407,6 +468,12 @@ mod tests {
             assert_eq!(spec.chain_id(), helios.chain.chain_id);
             assert!(url::Url::parse(spec.default_beacon).is_ok());
             assert!(!spec.boot_nodes.is_empty());
+            if let Checkpoints::Services(urls) = spec.checkpoints {
+                assert!(!urls.is_empty());
+                for url in urls {
+                    assert!(url::Url::parse(url).is_ok(), "{url}");
+                }
+            }
         }
     }
 

@@ -1237,8 +1237,10 @@ impl<P: Peers> Shared<P> {
     pub(crate) async fn seed(&self) -> bool {
         let mut probes = Vec::new();
         for &holder in &self.watch.addresses {
-            let name = vec![("ENS name", reverse_name(self.spec.ens_resolver, holder))];
-            probes.push(self.probe(holder, name));
+            if let Some(resolver) = self.spec.ens_resolver {
+                let name = vec![("ENS name", reverse_name(resolver, holder))];
+                probes.push(self.probe(holder, name));
+            }
             for token in self.spec.tokens {
                 let requests = vec![
                     (token.symbol, balance_of(token, holder)),
@@ -1311,7 +1313,10 @@ impl<P: Peers> Shared<P> {
                 let account = store.account(*address).ok();
                 Holding {
                     address: *address,
-                    name: primary_name(store, &self.env, self.spec.ens_resolver, *address),
+                    name: self
+                        .spec
+                        .ens_resolver
+                        .and_then(|resolver| primary_name(store, &self.env, resolver, *address)),
                     balance: account.map(|a| a.map_or(U256::ZERO, |a| a.balance)),
                     nonce: account.map(|a| a.map_or(0, |a| a.nonce)),
                     tokens: self

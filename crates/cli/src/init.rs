@@ -29,7 +29,7 @@ const HISTORY_QUESTION: &str = "Keep a transaction history for watched accounts?
 /// Answers given on the command line; whatever is left out is asked for.
 #[derive(Debug, Default, Args)]
 pub struct InitArgs {
-    /// Network to follow (sepolia or mainnet).
+    /// Network to follow (sepolia, hoodi or mainnet).
     #[arg(long)]
     pub network: Option<Network>,
     /// Watch-only address to track; repeat for several.
@@ -790,9 +790,27 @@ mod tests {
         assert_eq!(network.unwrap(), Network::Mainnet);
         assert_eq!(
             output,
-            "Network [sepolia]: unknown network \"goerli\"; expected sepolia or mainnet\n\
+            "Network [sepolia]: unknown network \"goerli\"; expected sepolia, hoodi or mainnet\n\
              Network [sepolia]: "
         );
+    }
+
+    #[test]
+    fn hoodi_config_parses_and_round_trips() {
+        let (network, _) = scripted("Hoodi\n", |i, o| prompt_network(i, o));
+        assert_eq!(network.unwrap(), Network::Hoodi);
+
+        let config = Config::parse("network = \"hoodi\"\n").unwrap();
+        assert_eq!(config, Config::new(Network::Hoodi, Vec::new()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        config.save(&path).unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("network = \"hoodi\"")
+        );
+        assert_eq!(Config::load(&path).unwrap(), Some(config));
     }
 
     #[test]

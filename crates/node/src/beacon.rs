@@ -15,18 +15,38 @@ use helios_consensus_core::consensus_spec::MainnetConsensusSpec;
 use helios_consensus_core::errors::ConsensusError;
 use helios_core::consensus::Consensus;
 use helios_ethereum::config::Config;
-use helios_ethereum::config::checkpoints::CheckpointFallback;
+use helios_ethereum::config::checkpoints::{CheckpointFallback, CheckpointFallbackService};
 use helios_ethereum::consensus::ConsensusClient;
 use helios_ethereum::database::FileDB;
 use helios_ethereum::rpc::http_rpc::HttpRpc;
+use reth_chainspec::EthereumHardfork;
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
 use url::Url;
 
 use crate::heads::HeadsSender;
-use crate::network::NetworkSpec;
+use crate::network::{Checkpoints, NetworkSpec, SLOT_SECONDS};
 
 type Client = ConsensusClient<MainnetConsensusSpec, HttpRpc, FileDB>;
+
+/// Slots per beacon epoch on every supported network.
+const SLOTS_PER_EPOCH: u64 = 32;
+
+/// helios's config for `spec`, with its Gloas epoch derived from reth's Amsterdam timestamp
+/// when scheduled so consensus and execution share one fork schedule.
+fn light_client_config(spec: &NetworkSpec) -> Config {
+    let mut base = spec.helios.to_base_config();
+    if let Some(timestamp) = spec
+        .chain
+        .hardforks
+        .fork(EthereumHardfork::Amsterdam)
+        .as_timestamp()
+        && let Some(elapsed) = timestamp.checked_sub(base.chain.genesis_time)
+    {
+        base.forks.gloas.epoch = elapsed / (SLOTS_PER_EPOCH * SLOT_SECONDS);
+    }
+    Config::from(base)
+}
 
 /// Where and how the light client syncs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,12 +76,11 @@ impl Beacon {
         config: BeaconConfig,
         heads: HeadsSender,
     ) -> Result<Self, BeaconError> {
-        let mut base = spec.helios.to_base_config();
-        base.consensus_rpc = Some(config.url.clone());
-        base.data_dir = Some(config.data_dir);
-        base.load_external_fallback = false;
-        base.strict_checkpoint_age = true;
-        let mut helios_config = Config::from(base);
+        let mut helios_config = light_client_config(spec);
+        helios_config.consensus_rpc = config.url.clone();
+        helios_config.data_dir = Some(config.data_dir);
+        helios_config.load_external_fallback = false;
+        helios_config.strict_checkpoint_age = true;
         helios_config.checkpoint = config.checkpoint;
 
         let mut client = Client::new(&config.url, Arc::new(helios_config))
@@ -144,21 +163,46 @@ impl std::fmt::Debug for Beacon {
     }
 }
 
-/// The newest finalized beacon block root that most of the community checkpoint-sync services
-/// (ethPandaOps's list) agree on.
+/// The newest finalized beacon block root that most of the network's checkpoint-sync services
+/// agree on.
 ///
 /// This trusts those services for weak subjectivity. It suits a first run, when helios has no
 /// saved checkpoint and its shipped default is too old; pass the result as
 /// [`BeaconConfig::checkpoint`].
 pub async fn community_checkpoint(spec: &NetworkSpec) -> Result<B256, BeaconError> {
-    let services = CheckpointFallback::new()
-        .build()
-        .await
-        .map_err(|err| BeaconError::Checkpoint(format!("{err:#}")))?;
-    services
-        .fetch_latest_checkpoint(&spec.helios)
-        .await
-        .map_err(|err| BeaconError::Checkpoint(format!("{err:#}")))
+    match spec.checkpoints {
+        Checkpoints::Community => {
+            let services = CheckpointFallback::new()
+                .build()
+                .await
+                .map_err(|err| BeaconError::Checkpoint(format!("{err:#}")))?;
+            services
+                .fetch_latest_checkpoint(&spec.helios)
+                .await
+                .map_err(|err| BeaconError::Checkpoint(format!("{err:#}")))
+        }
+        Checkpoints::Services(urls) => {
+            let services: Vec<CheckpointFallbackService> = urls
+                .iter()
+                .map(|url| {
+                    Ok(CheckpointFallbackService {
+                        endpoint: Url::parse(url).map_err(|err| {
+                            BeaconError::Checkpoint(format!("checkpoint url {url:?}: {err}"))
+                        })?,
+                        name: (*url).to_owned(),
+                        state: true,
+                        verification: true,
+                        contacts: None,
+                        notes: None,
+                        health: Vec::new(),
+                    })
+                })
+                .collect::<Result<_, BeaconError>>()?;
+            CheckpointFallback::fetch_latest_checkpoint_from_services(&services)
+                .await
+                .map_err(|err| BeaconError::Checkpoint(format!("{err:#}")))
+        }
+    }
 }
 
 /// The light client failed. helios reports errors as text, which these variants carry.
@@ -176,4 +220,33 @@ pub enum BeaconError {
     /// No community checkpoint could be fetched.
     #[error("no community checkpoint available: {0}")]
     Checkpoint(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::Network;
+
+    #[test]
+    fn gloas_epoch_comes_from_the_chain_specs_amsterdam_timestamp() {
+        assert_eq!(
+            light_client_config(&Network::Hoodi.spec())
+                .forks
+                .gloas
+                .epoch,
+            143_616
+        );
+        assert_eq!(
+            light_client_config(&Network::Sepolia.spec())
+                .forks
+                .gloas
+                .epoch,
+            353_024
+        );
+        let mainnet = Network::Mainnet.spec();
+        assert_eq!(
+            light_client_config(&mainnet).forks.gloas.epoch,
+            mainnet.helios.to_base_config().forks.gloas.epoch
+        );
+    }
 }

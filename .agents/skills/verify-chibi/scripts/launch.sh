@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds chibi, starts one isolated instance, and waits until its JSON-RPC answers.
-# Usage: launch.sh [--network sepolia|mainnet] [--port N] [--timeout SECONDS] [--history] ADDRESS...
+# Usage: launch.sh [--network sepolia|hoodi|mainnet] [--port N] [--timeout SECONDS] [--history] ADDRESS...
 # Prints the run directory on the last line of stdout. Every other helper takes it.
 set -eu
 
