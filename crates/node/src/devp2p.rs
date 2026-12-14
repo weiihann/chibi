@@ -883,7 +883,9 @@ fn net_error(err: &RequestError, capability: &'static str) -> NetError {
         RequestError::ChannelClosed => NetError::Stopped,
         RequestError::UnsupportedCapability => NetError::NoPeer { capability },
         RequestError::Timeout => NetError::Timeout,
-        RequestError::ConnectionDropped | RequestError::BadResponse => NetError::Rejected,
+        RequestError::ConnectionDropped
+        | RequestError::BadResponse
+        | RequestError::InvalidRequest => NetError::Rejected,
     }
 }
 
@@ -1875,7 +1877,7 @@ mod tests {
                 peer_id: PEER,
                 request: GetCells {
                     hashes: vec![head],
-                    cell_mask: B128::repeat_byte(0xff)
+                    cell_mask: reth_eth_wire_types::CellMasks::Shared(B128::repeat_byte(0xff)),
                 },
                 response,
             }),

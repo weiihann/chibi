@@ -596,7 +596,7 @@ pub enum BlockPart {
 
 /// A peer reply failed verification. The sender lied or the reply was garbled, except for the
 /// `*Unavailable` variants, which mean the peer lacks the data and blame nobody.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error)]
 pub enum VerifyError {
     /// A header does not hash to the trusted or linked hash.
     #[error("header hash {got} does not match expected {expected}")]
@@ -915,12 +915,10 @@ mod tests {
             })
             .unwrap();
         reply.accounts.extend(next.accounts);
-        assert_eq!(
+        assert!(matches!(
             query.verify(reply),
-            Err(VerifyError::PastLimit {
-                root: head.header().state_root
-            })
-        );
+            Err(VerifyError::PastLimit { root }) if root == head.header().state_root
+        ));
     }
 
     #[test]
@@ -930,7 +928,7 @@ mod tests {
         let root = head.header().state_root;
         let query = AccountQuery::new(&head, NOBODY);
         let error = query.verify(AccountReply::default()).unwrap_err();
-        assert_eq!(error, VerifyError::RootUnavailable { root });
+        assert!(matches!(error, VerifyError::RootUnavailable { root: r } if r == root));
         assert!(!error.blames_peer());
 
         let query = wanted(account(&world, &head, TOKEN).slot(U256::from(1)));
@@ -948,17 +946,16 @@ mod tests {
         let query = CodeQuery::new(hash);
         assert_eq!(query.verify(Some(code)).unwrap().at(), None);
         let forged = Bytes::from_static(&[0x00]);
-        assert_eq!(
-            query.verify(Some(forged.clone())),
-            Err(VerifyError::CodeHash {
-                expected: hash,
-                got: keccak256(&forged)
-            })
-        );
-        assert_eq!(
+        let forged_hash = keccak256(&forged);
+        assert!(matches!(
+            query.verify(Some(forged)),
+            Err(VerifyError::CodeHash { expected, got })
+                if expected == hash && got == forged_hash
+        ));
+        assert!(matches!(
             query.verify(None),
-            Err(VerifyError::CodeUnavailable { hash })
-        );
+            Err(VerifyError::CodeUnavailable { hash: h }) if h == hash
+        ));
     }
 
     #[test]
@@ -977,20 +974,16 @@ mod tests {
         );
 
         let missing_middle = between[1..].to_vec();
-        assert_eq!(
-            chain(&anchor, world.verified(hashes[2]), missing_middle).unwrap_err(),
-            VerifyError::HeaderHash {
-                expected: hashes[1],
-                got: hashes[0]
-            }
-        );
-        assert_eq!(
-            chain(&anchor, world.verified(hashes[2]), Vec::new()).unwrap_err(),
-            VerifyError::ChainBreak {
-                anchor: anchor.hash(),
-                number: anchor.number() + 3
-            }
-        );
+        assert!(matches!(
+            chain(&anchor, world.verified(hashes[2]), missing_middle),
+            Err(VerifyError::HeaderHash { expected, got })
+                if expected == hashes[1] && got == hashes[0]
+        ));
+        assert!(matches!(
+            chain(&anchor, world.verified(hashes[2]), Vec::new()),
+            Err(VerifyError::ChainBreak { anchor: a, number })
+                if a == anchor.hash() && number == anchor.number() + 3
+        ));
     }
 
     #[test]
@@ -1002,22 +995,22 @@ mod tests {
 
         let mut body = world.body(hash);
         body.transactions.clear();
-        assert_eq!(
-            super::body(header.clone(), body).unwrap_err(),
-            VerifyError::Root {
-                block: hash,
-                part: BlockPart::Transactions
-            }
-        );
+        assert!(matches!(
+            super::body(header.clone(), body),
+            Err(VerifyError::Root {
+                block,
+                part: BlockPart::Transactions,
+            }) if block == hash
+        ));
         let mut receipts = world.receipts(hash);
         receipts[0].cumulative_gas_used += 1;
-        assert_eq!(
-            super::receipts(header, receipts).unwrap_err(),
-            VerifyError::Root {
-                block: hash,
-                part: BlockPart::Receipts
-            }
-        );
+        assert!(matches!(
+            super::receipts(header, receipts),
+            Err(VerifyError::Root {
+                block,
+                part: BlockPart::Receipts,
+            }) if block == hash
+        ));
     }
 
     #[test]
@@ -1026,7 +1019,7 @@ mod tests {
         let tx = crate::testing::legacy_transfer(7, NOBODY, eth(1));
         let full = world.mine(BlockWrites::default().tx(tx, 21_000, 2));
         let error = super::receipts(world.verified(full), Vec::new()).unwrap_err();
-        assert_eq!(error, VerifyError::ReceiptsUnavailable { block: full });
+        assert!(matches!(error, VerifyError::ReceiptsUnavailable { block } if block == full));
         assert!(!error.blames_peer());
 
         let empty = world.mine(BlockWrites::default());

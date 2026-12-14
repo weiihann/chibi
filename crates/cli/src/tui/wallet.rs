@@ -7,9 +7,9 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use alloy_primitives::{Address, hex};
-use alloy_signer_local::coins_bip39::{English, Mnemonic, MnemonicError, Wordlist};
+use alloy_signer_local::coins_bip39::{English, Entropy, Mnemonic, Wordlist};
 use alloy_signer_local::{LocalSignerError, MnemonicBuilder, PrivateKeySigner};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::config::{Config, ConfigError, parse_address};
 
@@ -51,7 +51,9 @@ pub enum SecretError {
 
 /// A new 12-word English recovery phrase from 16 bytes of the thread's CSPRNG.
 pub fn generate() -> Zeroizing<String> {
-    Zeroizing::new(Mnemonic::<English>::new(&mut rand::thread_rng()).to_phrase())
+    let mut bytes = Zeroizing::new([0u8; 16]);
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), bytes.as_mut_slice());
+    Mnemonic::<English>::new_from_entropy(Entropy::from(*bytes)).to_phrase()
 }
 
 /// Two distinct positions of a [`PHRASE_WORDS`]-word phrase, 0-based, to ask back.
@@ -102,15 +104,8 @@ fn parse_phrase(text: &str, count: usize) -> Result<Secret, SecretError> {
             return Err(SecretError::Word(at + 1));
         }
     }
-    match Mnemonic::<English>::new_from_phrase(&phrase) {
-        Ok(_) => Ok(Secret::Phrase(phrase)),
-        Err(err) => {
-            if let MnemonicError::InvalidPhrase(mut echoed) = err {
-                echoed.zeroize();
-            }
-            Err(SecretError::Checksum)
-        }
-    }
+    Mnemonic::<English>::new_from_phrase(&phrase).map_err(|_| SecretError::Checksum)?;
+    Ok(Secret::Phrase(phrase))
 }
 
 /// The signer `secret` holds: the key itself, or the phrase's first account.

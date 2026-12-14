@@ -301,7 +301,7 @@ impl Found {
             let index = change.block_access_index.0;
             self.owning.insert((account, index));
             if let Some(touch) = self.touch(account, index) {
-                touch.code = Some(change.new_code.clone());
+                touch.code = Some(change.new_code().clone());
             }
         }
         for slot in &changes.storage_changes {

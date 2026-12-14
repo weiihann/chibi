@@ -453,15 +453,16 @@ impl Disk {
         let path = self.dir().join(KEY_FILE);
         match fs::read_to_string(&path) {
             Ok(text) => {
-                let bytes = hex::decode(text.trim())
+                let mut bytes = [0u8; 32];
+                hex::decode_to_slice(text.trim(), &mut bytes)
                     .map_err(|err| NodeError::Disk(format!("{}: {err}", path.display())))?;
-                SecretKey::from_slice(&bytes)
+                SecretKey::from_secret_bytes(bytes)
                     .map_err(|err| NodeError::Disk(format!("{}: {err}", path.display())))
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 let key = rng_secret_key();
                 let mut file = private_file(&path).map_err(|err| io_error(&path, &err))?;
-                file.write_all(hex::encode(key.secret_bytes()).as_bytes())
+                file.write_all(hex::encode(key.to_secret_bytes()).as_bytes())
                     .and_then(|()| file.sync_all())
                     .map_err(|err| io_error(&path, &err))?;
                 Ok(key)
@@ -731,7 +732,7 @@ fn open_read_only(path: &Path) -> Result<Connection, NodeError> {
 fn read_error(path: &Path, err: &rusqlite::Error) -> NodeError {
     match err.sqlite_error() {
         // A crashed writer left a hot journal, which a read-only connection cannot roll back.
-        Some(failure) if failure.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK => {
+        Some(failure) if failure.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_ROLLBACK => {
             NodeError::Disk(format!(
                 "{}: interrupted write; start the node once to recover the database",
                 path.display()

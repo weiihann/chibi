@@ -52,5 +52,5 @@ chibi-core = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
-alloy-signer = "2.5"
-alloy-signer-local = "2.5"
+alloy-signer.workspace = true
+alloy-signer-local.workspace = true

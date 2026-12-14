@@ -24,10 +24,10 @@ revm = { workspace = true, features = ["optional_block_gas_limit"] }
 reth-chainspec.workspace = true
 reth-trie-common.workspace = true
 thiserror.workspace = true
-alloy-signer = { version = "2.5", optional = true }
-alloy-signer-local = { version = "2.5", optional = true }
+alloy-signer = { workspace = true, optional = true }
+alloy-signer-local = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
-alloy-signer = "2.5"
-alloy-signer-local = "2.5"
+alloy-signer.workspace = true
+alloy-signer-local.workspace = true

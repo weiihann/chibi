@@ -5,7 +5,7 @@ members = ["crates/core", "crates/node", "crates/cli"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 
 [workspace.lints.rust]
@@ -30,21 +30,21 @@ needless_pass_by_value = "warn"
 chibi-core = { path = "crates/core" }
 chibi-node = { path = "crates/node" }
 
-helios-ethereum = { git = "https://github.com/a16z/helios", rev = "68e3d07c7ca7a731334004e461a87b695b451e16" }
-helios-core = { git = "https://github.com/a16z/helios", rev = "68e3d07c7ca7a731334004e461a87b695b451e16" }
-helios-consensus-core = { git = "https://github.com/a16z/helios", rev = "68e3d07c7ca7a731334004e461a87b695b451e16" }
+helios-ethereum = { git = "https://github.com/a16z/helios", rev = "088f19ee9066dc5993a8fd1f7f9df38108c911d4" }
+helios-core = { git = "https://github.com/a16z/helios", rev = "088f19ee9066dc5993a8fd1f7f9df38108c911d4" }
+helios-consensus-core = { git = "https://github.com/a16z/helios", rev = "088f19ee9066dc5993a8fd1f7f9df38108c911d4" }
 
-reth-chainspec = { git = "https://github.com/paradigmxyz/reth", rev = "7a5c817ab841b8b5ceea6dccb4f100a4d973b9e0" }
-reth-eth-wire = { git = "https://github.com/paradigmxyz/reth", rev = "7a5c817ab841b8b5ceea6dccb4f100a4d973b9e0" }
-reth-eth-wire-types = { git = "https://github.com/paradigmxyz/reth", rev = "7a5c817ab841b8b5ceea6dccb4f100a4d973b9e0" }
-reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", rev = "7a5c817ab841b8b5ceea6dccb4f100a4d973b9e0" }
-reth-network = { git = "https://github.com/paradigmxyz/reth", rev = "7a5c817ab841b8b5ceea6dccb4f100a4d973b9e0" }
-reth-network-api = { git = "https://github.com/paradigmxyz/reth", rev = "7a5c817ab841b8b5ceea6dccb4f100a4d973b9e0" }
-reth-network-p2p = { git = "https://github.com/paradigmxyz/reth", rev = "7a5c817ab841b8b5ceea6dccb4f100a4d973b9e0" }
-reth-network-peers = { git = "https://github.com/paradigmxyz/reth", rev = "7a5c817ab841b8b5ceea6dccb4f100a4d973b9e0" }
-reth-storage-api = { git = "https://github.com/paradigmxyz/reth", rev = "7a5c817ab841b8b5ceea6dccb4f100a4d973b9e0" }
-reth-tasks = { git = "https://github.com/paradigmxyz/reth", rev = "7a5c817ab841b8b5ceea6dccb4f100a4d973b9e0" }
-reth-trie-common = { git = "https://github.com/paradigmxyz/reth", rev = "7a5c817ab841b8b5ceea6dccb4f100a4d973b9e0" }
+reth-chainspec = { git = "https://github.com/paradigmxyz/reth", rev = "749867fecaafa39bdc1b176976df0cee2c8f8f37" }
+reth-eth-wire = { git = "https://github.com/paradigmxyz/reth", rev = "749867fecaafa39bdc1b176976df0cee2c8f8f37" }
+reth-eth-wire-types = { git = "https://github.com/paradigmxyz/reth", rev = "749867fecaafa39bdc1b176976df0cee2c8f8f37" }
+reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", rev = "749867fecaafa39bdc1b176976df0cee2c8f8f37" }
+reth-network = { git = "https://github.com/paradigmxyz/reth", rev = "749867fecaafa39bdc1b176976df0cee2c8f8f37" }
+reth-network-api = { git = "https://github.com/paradigmxyz/reth", rev = "749867fecaafa39bdc1b176976df0cee2c8f8f37" }
+reth-network-p2p = { git = "https://github.com/paradigmxyz/reth", rev = "749867fecaafa39bdc1b176976df0cee2c8f8f37" }
+reth-network-peers = { git = "https://github.com/paradigmxyz/reth", rev = "749867fecaafa39bdc1b176976df0cee2c8f8f37" }
+reth-storage-api = { git = "https://github.com/paradigmxyz/reth", rev = "749867fecaafa39bdc1b176976df0cee2c8f8f37" }
+reth-tasks = { git = "https://github.com/paradigmxyz/reth", rev = "749867fecaafa39bdc1b176976df0cee2c8f8f37" }
+reth-trie-common = { git = "https://github.com/paradigmxyz/reth", rev = "749867fecaafa39bdc1b176976df0cee2c8f8f37" }
 
 revm = { version = "43.0.3", default-features = false, features = [
     "std",
@@ -53,15 +53,17 @@ revm = { version = "43.0.3", default-features = false, features = [
     "optional_fee_charge",
 ] }
 alloy-evm = "0.39.0"
-alloy-eip7928 = { version = "0.4.11", features = ["rlp"] }
+alloy-eip7928 = { version = "0.4.13", features = ["rlp"] }
 alloy-primitives = { version = "1.7", features = ["serde", "rlp"] }
-alloy-consensus = { version = "2.5", features = ["k256", "serde"] }
-alloy-eips = { version = "2.5", features = ["serde"] }
-alloy-rlp = "0.3.16"
-alloy-trie = "0.9.8"
+alloy-consensus = { version = "2.7", features = ["k256", "serde"] }
+alloy-eips = { version = "2.7", features = ["serde"] }
+alloy-rlp = "0.3.17"
+alloy-trie = "0.9.9"
 alloy-sol-types = "1.7"
-alloy-ens = { version = "2.5", default-features = false }
-alloy-rpc-types-eth = { version = "2.5", features = ["serde"] }
+alloy-ens = { version = "2.7", default-features = false }
+alloy-rpc-types-eth = { version = "2.7", features = ["serde"] }
+alloy-signer = "2.7"
+alloy-signer-local = "2.7"
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs"] }
 futures = "0.3"
@@ -71,14 +73,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"] }
-toml = "0.8"
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+toml = "1"
 url = "2"
 eyre = "0.6"
 clap = { version = "4", features = ["derive"] }
 jsonrpsee = { version = "0.26", features = ["server", "macros"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["cors"] }
+tower-http = { version = "0.7", features = ["cors"] }
 tempfile = "3"
 proptest = "1"
 

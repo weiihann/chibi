@@ -850,22 +850,24 @@ mod tests {
             Vec::<AccountChanges>::decode(&mut world.bal(hash).unwrap().as_ref()).unwrap();
         bal[0].balance_changes[0].post_balance = eth(400);
         let forged = Bytes::from(alloy_rlp::encode(&bal));
-        assert_eq!(
-            verify::bal(header.clone(), Some(forged)).unwrap_err(),
-            VerifyError::BalHash {
-                expected,
-                got: alloy_eip7928::compute_block_access_list_hash(&bal)
-            }
-        );
+        let forged_hash = alloy_eip7928::compute_block_access_list_hash(&bal);
+        assert!(matches!(
+            verify::bal(header.clone(), Some(forged)),
+            Err(VerifyError::BalHash { expected: e, got })
+                if e == expected && got == forged_hash
+        ));
         let unavailable = verify::bal(header, None).unwrap_err();
-        assert_eq!(unavailable, VerifyError::BalUnavailable { block: hash });
+        assert!(matches!(
+            unavailable,
+            VerifyError::BalUnavailable { block } if block == hash
+        ));
         assert!(!unavailable.blames_peer());
 
         let pre_fork = world.mine_without_bal(BlockWrites::default());
-        assert_eq!(
-            verify::bal(world.verified(pre_fork), None).unwrap_err(),
-            VerifyError::NoBalHash { block: pre_fork }
-        );
+        assert!(matches!(
+            verify::bal(world.verified(pre_fork), None),
+            Err(VerifyError::NoBalHash { block }) if block == pre_fork
+        ));
     }
 
     #[test]
