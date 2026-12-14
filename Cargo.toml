@@ -30,9 +30,9 @@ needless_pass_by_value = "warn"
 chibi-core = { path = "crates/core" }
 chibi-node = { path = "crates/node" }
 
-helios-ethereum = { git = "https://github.com/a16z/helios", rev = "088f19ee9066dc5993a8fd1f7f9df38108c911d4" }
-helios-core = { git = "https://github.com/a16z/helios", rev = "088f19ee9066dc5993a8fd1f7f9df38108c911d4" }
-helios-consensus-core = { git = "https://github.com/a16z/helios", rev = "088f19ee9066dc5993a8fd1f7f9df38108c911d4" }
+helios-ethereum = { git = "https://github.com/a16z/helios", rev = "6c082f7901e40a464ab3805dccb2178c79c9134e" }
+helios-core = { git = "https://github.com/a16z/helios", rev = "6c082f7901e40a464ab3805dccb2178c79c9134e" }
+helios-consensus-core = { git = "https://github.com/a16z/helios", rev = "6c082f7901e40a464ab3805dccb2178c79c9134e" }
 
 reth-chainspec = { git = "https://github.com/paradigmxyz/reth", rev = "749867fecaafa39bdc1b176976df0cee2c8f8f37" }
 reth-eth-wire = { git = "https://github.com/paradigmxyz/reth", rev = "749867fecaafa39bdc1b176976df0cee2c8f8f37" }

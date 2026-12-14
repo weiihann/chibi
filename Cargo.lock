@@ -510,7 +510,7 @@ dependencies = [
  "futures-utils-wasm",
  "http 1.6.0",
  "lru",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project",
  "reqwest 0.13.5",
  "serde",
@@ -800,7 +800,7 @@ dependencies = [
  "derive_more",
  "futures",
  "futures-utils-wasm",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "serde",
  "serde_json",
@@ -1922,7 +1922,7 @@ dependencies = [
  "helios-consensus-core",
  "helios-core",
  "helios-ethereum",
- "parking_lot",
+ "parking_lot 0.12.5",
  "reth-chainspec",
  "reth-eth-wire",
  "reth-eth-wire-types",
@@ -2328,7 +2328,7 @@ dependencies = [
  "derive_more",
  "document-features",
  "mio",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rustix",
  "signal-hook",
  "signal-hook-mio",
@@ -2615,7 +2615,7 @@ dependencies = [
  "hashbrown 0.14.5",
  "lock_api",
  "once_cell",
- "parking_lot_core",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -2812,7 +2812,7 @@ dependencies = [
  "libp2p-identity",
  "more-asserts",
  "multiaddr",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rand 0.10.5",
  "smallvec",
  "socket2",
@@ -3047,7 +3047,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3738,8 +3738,8 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "helios-common"
-version = "0.12.2"
-source = "git+https://github.com/a16z/helios?rev=088f19ee9066dc5993a8fd1f7f9df38108c911d4#088f19ee9066dc5993a8fd1f7f9df38108c911d4"
+version = "0.12.0"
+source = "git+https://github.com/a16z/helios?rev=6c082f7901e40a464ab3805dccb2178c79c9134e#6c082f7901e40a464ab3805dccb2178c79c9134e"
 dependencies = [
  "alloy",
  "async-trait",
@@ -3754,8 +3754,8 @@ dependencies = [
 
 [[package]]
 name = "helios-consensus-core"
-version = "0.12.2"
-source = "git+https://github.com/a16z/helios?rev=088f19ee9066dc5993a8fd1f7f9df38108c911d4#088f19ee9066dc5993a8fd1f7f9df38108c911d4"
+version = "0.12.0"
+source = "git+https://github.com/a16z/helios?rev=6c082f7901e40a464ab3805dccb2178c79c9134e#6c082f7901e40a464ab3805dccb2178c79c9134e"
 dependencies = [
  "alloy",
  "alloy-rlp",
@@ -3778,8 +3778,8 @@ dependencies = [
 
 [[package]]
 name = "helios-core"
-version = "0.12.2"
-source = "git+https://github.com/a16z/helios?rev=088f19ee9066dc5993a8fd1f7f9df38108c911d4#088f19ee9066dc5993a8fd1f7f9df38108c911d4"
+version = "0.12.0"
+source = "git+https://github.com/a16z/helios?rev=6c082f7901e40a464ab3805dccb2178c79c9134e#6c082f7901e40a464ab3805dccb2178c79c9134e"
 dependencies = [
  "alloy",
  "alloy-trie",
@@ -3789,10 +3789,11 @@ dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.4",
  "helios-common",
+ "helios-verifiable-api-client",
  "hex",
  "jsonrpsee 0.19.0",
  "openssl",
- "parking_lot",
+ "parking_lot 0.12.5",
  "reqwest 0.12.28",
  "revm",
  "schnellru",
@@ -3808,8 +3809,8 @@ dependencies = [
 
 [[package]]
 name = "helios-ethereum"
-version = "0.12.2"
-source = "git+https://github.com/a16z/helios?rev=088f19ee9066dc5993a8fd1f7f9df38108c911d4#088f19ee9066dc5993a8fd1f7f9df38108c911d4"
+version = "0.12.0"
+source = "git+https://github.com/a16z/helios?rev=6c082f7901e40a464ab3805dccb2178c79c9134e#6c082f7901e40a464ab3805dccb2178c79c9134e"
 dependencies = [
  "alloy",
  "alloy-trie",
@@ -3826,7 +3827,7 @@ dependencies = [
  "helios-revm-utils",
  "hex",
  "openssl",
- "parking_lot",
+ "parking_lot 0.12.5",
  "reqwest 0.12.28",
  "retri",
  "revm",
@@ -3846,8 +3847,8 @@ dependencies = [
 
 [[package]]
 name = "helios-revm-utils"
-version = "0.12.2"
-source = "git+https://github.com/a16z/helios?rev=088f19ee9066dc5993a8fd1f7f9df38108c911d4#088f19ee9066dc5993a8fd1f7f9df38108c911d4"
+version = "0.12.0"
+source = "git+https://github.com/a16z/helios?rev=6c082f7901e40a464ab3805dccb2178c79c9134e#6c082f7901e40a464ab3805dccb2178c79c9134e"
 dependencies = [
  "alloy",
  "eyre",
@@ -3857,6 +3858,36 @@ dependencies = [
  "revm",
  "thiserror 1.0.69",
  "tracing",
+]
+
+[[package]]
+name = "helios-verifiable-api-client"
+version = "0.12.0"
+source = "git+https://github.com/a16z/helios?rev=6c082f7901e40a464ab3805dccb2178c79c9134e#6c082f7901e40a464ab3805dccb2178c79c9134e"
+dependencies = [
+ "alloy",
+ "async-trait",
+ "eyre",
+ "helios-common",
+ "helios-verifiable-api-types",
+ "reqwest 0.12.28",
+ "reqwest-middleware",
+ "reqwest-retry",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "helios-verifiable-api-types"
+version = "0.12.0"
+source = "git+https://github.com/a16z/helios?rev=6c082f7901e40a464ab3805dccb2178c79c9134e#6c082f7901e40a464ab3805dccb2178c79c9134e"
+dependencies = [
+ "alloy",
+ "helios-common",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3970,7 +4001,7 @@ dependencies = [
  "ipconfig",
  "moka",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rand 0.9.5",
  "resolv-conf",
  "smallvec",
@@ -3995,7 +4026,7 @@ dependencies = [
  "moka",
  "ndk-context",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rand 0.10.5",
  "resolv-conf",
  "smallvec",
@@ -4506,6 +4537,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "instant"
+version = "0.1.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0242819d153cba4b4b05a5a8f2a7e9bbf97b6055b2a002b395c96b5ff3c0222"
+dependencies = [
+ "cfg-if",
+ "js-sys",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "ipconfig"
 version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4789,7 +4832,7 @@ dependencies = [
  "globset",
  "hyper 0.14.32",
  "jsonrpsee-types 0.19.0",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rand 0.8.8",
  "rustc-hash 1.1.0",
  "serde",
@@ -4813,7 +4856,7 @@ dependencies = [
  "http-body 1.1.0",
  "http-body-util",
  "jsonrpsee-types 0.26.2",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project",
  "rand 0.9.5",
  "rustc-hash 2.1.4",
@@ -5294,7 +5337,7 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "equivalent",
- "parking_lot",
+ "parking_lot 0.12.5",
  "portable-atomic",
  "smallvec",
  "tagptr",
@@ -5427,7 +5470,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5770,12 +5813,37 @@ dependencies = [
 
 [[package]]
 name = "parking_lot"
+version = "0.11.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d17b78036a60663b797adeaee46f5c9dfebb86948d1255007a1d6be0271ff99"
+dependencies = [
+ "instant",
+ "lock_api",
+ "parking_lot_core 0.8.6",
+]
+
+[[package]]
+name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
  "lock_api",
- "parking_lot_core",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60a2cfe6f0ad2bfc16aefa463b497d5c7a5ecd44a23efa72aa342d90177356dc"
+dependencies = [
+ "cfg-if",
+ "instant",
+ "libc",
+ "redox_syscall 0.2.16",
+ "smallvec",
+ "winapi",
 ]
 
 [[package]]
@@ -5786,7 +5854,7 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if",
  "libc",
- "redox_syscall",
+ "redox_syscall 0.5.18",
  "smallvec",
  "windows-link 0.2.1",
 ]
@@ -6379,7 +6447,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6657,6 +6725,15 @@ dependencies = [
 
 [[package]]
 name = "redox_syscall"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb5a58c1855b4b6819d59012155603f0b22ad30cad752600aadfcb695265519a"
+dependencies = [
+ "bitflags 1.3.2",
+]
+
+[[package]]
+name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
@@ -6807,6 +6884,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "reqwest-middleware"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57f17d28a6e6acfe1733fe24bcd30774d13bffa4b8a22535b4c8c98423088d4e"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "http 1.6.0",
+ "reqwest 0.12.28",
+ "serde",
+ "thiserror 1.0.69",
+ "tower-service",
+]
+
+[[package]]
+name = "reqwest-retry"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29c73e4195a6bfbcb174b790d9b3407ab90646976c55de58a6515da25d851178"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures",
+ "getrandom 0.2.17",
+ "http 1.6.0",
+ "hyper 1.13.1",
+ "parking_lot 0.11.2",
+ "reqwest 0.12.28",
+ "reqwest-middleware",
+ "retry-policies",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "wasm-timer",
+]
+
+[[package]]
 name = "resolv-conf"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6892,7 +7006,7 @@ source = "git+https://github.com/paradigmxyz/reth?rev=749867fecaafa39bdc1b176976
 dependencies = [
  "crossbeam-channel",
  "either",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rayon",
  "reth-concurrency-macros",
  "reth-primitives-traits",
@@ -6945,7 +7059,7 @@ dependencies = [
  "discv5",
  "enr",
  "itertools 0.14.0",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rand 0.9.5",
  "reth-ethereum-forks",
  "reth-lru",
@@ -7262,7 +7376,7 @@ dependencies = [
  "futures",
  "itertools 0.14.0",
  "metrics",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project",
  "rand 0.9.5",
  "reth-chainspec",
@@ -7527,7 +7641,7 @@ dependencies = [
  "futures-util",
  "imbl",
  "metrics",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project",
  "reth-chain-state",
  "reth-chainspec",
@@ -7564,7 +7678,7 @@ dependencies = [
  "alloy-trie",
  "auto_impl",
  "itertools 0.14.0",
- "parking_lot",
+ "parking_lot 0.12.5",
  "reth-concurrency",
  "reth-execution-errors",
  "reth-primitives-traits",
@@ -7634,6 +7748,15 @@ checksum = "c38316070fbd6504dcbb6042225f2608f2323c71155836c9b48f192113f68782"
 dependencies = [
  "tokio",
  "zduny-wasm-timer",
+]
+
+[[package]]
+name = "retry-policies"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5875471e6cab2871bc150ecb8c727db5113c9338cc3354dc5ee3425b6aa40a1c"
+dependencies = [
+ "rand 0.8.8",
 ]
 
 [[package]]
@@ -8007,7 +8130,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8064,7 +8187,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9011,7 +9134,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9021,7 +9144,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9048a889effe34a5cddee0af7f53285198b16dca3be510858d38dfdb3e62a04e"
 dependencies = [
  "bitflags 2.13.2",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rustix",
  "signal-hook",
  "windows-sys 0.101.0",
@@ -9930,6 +10053,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "wasm-timer"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be0ecb0db480561e9a7642b5d3e4187c128914e58aa84330b9493e3eb68c5e7f"
+dependencies = [
+ "futures",
+ "js-sys",
+ "parking_lot 0.11.2",
+ "pin-utils",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "wasmtimer"
 version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9937,7 +10075,7 @@ checksum = "c62b7f338e4397a45d054c15a2b36a93d57cccdda7be11a7d7b045d47b5e70ce"
 dependencies = [
  "futures",
  "js-sys",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "slab",
  "wasm-bindgen",
@@ -10082,7 +10220,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10527,7 +10665,7 @@ checksum = "f52bd30296679f51dce4a4da2a5050d9401d09866d89b89d860da37bc3ec08df"
 dependencies = [
  "futures",
  "js-sys",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-utils",
  "wasm-bindgen",
  "wasm-bindgen-futures",

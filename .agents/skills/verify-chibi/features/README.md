@@ -8,7 +8,7 @@ This directory is the maintained source for verifying chibi's user-facing behavi
 - Recipes that need their own scratch HOME (onboarding, the TUI) create it under the root `launch.sh` uses: `ROOT=${CHIBI_VERIFY_ROOT:-/tmp/chibi-verify}; mkdir -p "$ROOT"`. When `/tmp` is full, chibi fails with `No space left on device` and `install.sh` with a `mktemp` error; set `CHIBI_VERIFY_ROOT` and `TMPDIR` to a directory on a disk with room.
 - `doctor.sh "$RUN_DIR"` exits 0, including the head-freshness check.
 - `cast`, `curl`, `lsof`, and `tmux` are on `PATH`, and `bun` for `wallet-check.sh`.
-- Outbound access to Sepolia devp2p peers, `https://beacon.sepolia.ethpandaops.io/nimbus` (the light client's beacon API), and `https://ethereum-sepolia-rpc.publicnode.com` (the oracle).
+- Outbound access to Sepolia devp2p peers, `https://lodestar-sepolia.chainsafe.io` (the light client's beacon API), and `https://ethereum-sepolia-rpc.publicnode.com` (the oracle).
 - Never drive the user's own chibi (default port 8545).
 
 ## Driving conventions
