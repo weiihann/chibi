@@ -14,6 +14,7 @@ use crate::activity::{self, format_units};
 use crate::config::{AddressError, parse_address};
 use crate::style::ColorProfile;
 use crate::tui::cat::Pose;
+use crate::tui::input::{SecretInput, TextInput};
 use crate::tui::transfer::{Asset, Draft, Fee, Quote, Quoted};
 use crate::tui::wallet::{self, SECRET_BYTES, Secret};
 
@@ -230,9 +231,9 @@ pub struct Form {
     /// What is sent.
     pub asset: Asset,
     /// The amount as typed.
-    pub amount: String,
+    pub amount: TextInput,
     /// The recipient as typed.
-    pub to: String,
+    pub to: TextInput,
     /// Why the amount cannot be sent.
     pub amount_error: Option<String>,
     /// Why the recipient cannot be sent to.
@@ -249,7 +250,7 @@ pub struct Form {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Picker {
     /// Typed text that a symbol or name must contain, ignoring case.
-    pub filter: String,
+    pub filter: TextInput,
     /// The highlighted asset; the first match stands in while it does not match.
     pub highlighted: Asset,
 }
@@ -257,7 +258,7 @@ pub struct Picker {
 impl Picker {
     /// The entries of `assets` the filter matches, in order.
     pub fn matches(&self, assets: &[Asset]) -> Vec<Asset> {
-        let filter = self.filter.to_lowercase();
+        let filter = self.filter.as_str().to_lowercase();
         assets
             .iter()
             .copied()
@@ -293,8 +294,8 @@ impl Default for Form {
         Self {
             field: Field::Amount,
             asset: Asset::Eth,
-            amount: String::new(),
-            to: String::new(),
+            amount: TextInput::new(),
+            to: TextInput::new(),
             amount_error: None,
             to_error: None,
             fee_error: None,
@@ -444,13 +445,13 @@ pub struct Setup {
     /// Which of them is being asked.
     pub asking: usize,
     /// A confirmation word or the secret to import, in a buffer of [`SECRET_BYTES`].
-    pub input: Zeroizing<String>,
+    pub input: SecretInput,
     /// The existing keystore's path as typed.
-    pub path: String,
+    pub path: TextInput,
     /// The address to watch as typed.
-    pub address: String,
+    pub address: TextInput,
     /// The new password typed again, in a buffer of [`PASSWORD_BYTES`].
-    pub again: Zeroizing<String>,
+    pub again: SecretInput,
     /// The password field taking the keys.
     pub entry: Entry,
     /// Why the last step was refused.
@@ -468,10 +469,10 @@ impl Setup {
             phrase: None,
             asked: [0, 1],
             asking: 0,
-            input: Zeroizing::new(String::with_capacity(SECRET_BYTES)),
-            path: String::new(),
-            address: String::new(),
-            again: Zeroizing::new(String::with_capacity(PASSWORD_BYTES)),
+            input: SecretInput::with_capacity(SECRET_BYTES),
+            path: TextInput::new(),
+            address: TextInput::new(),
+            again: SecretInput::with_capacity(PASSWORD_BYTES),
             entry: Entry::First,
             error: None,
             saving: false,
@@ -483,8 +484,8 @@ impl Setup {
     fn discard(&mut self) {
         self.phrase = None;
         self.secret = None;
-        self.input.zeroize();
-        self.again.zeroize();
+        self.input.clear();
+        self.again.clear();
         self.path.clear();
         self.address.clear();
         self.asking = 0;
@@ -554,11 +555,17 @@ impl HistoryPane {
                 }
                 Key::Char(_)
                 | Key::Backspace
+                | Key::Delete
                 | Key::EraseWord
                 | Key::EraseAll
+                | Key::KillToEnd
                 | Key::Enter
                 | Key::Left
-                | Key::Right => {}
+                | Key::Right
+                | Key::WordLeft
+                | Key::WordRight
+                | Key::Home
+                | Key::End => {}
             },
             HistoryMode::Detail { first } => match key {
                 Key::Char('h') => self.mode = HistoryMode::Closed,
@@ -574,11 +581,17 @@ impl HistoryPane {
                     };
                 }
                 Key::Char(_)
+                | Key::Delete
                 | Key::EraseWord
                 | Key::EraseAll
+                | Key::KillToEnd
                 | Key::Enter
                 | Key::Left
-                | Key::Right => {}
+                | Key::Right
+                | Key::WordLeft
+                | Key::WordRight
+                | Key::Home
+                | Key::End => {}
             },
         }
     }
@@ -623,7 +636,7 @@ pub struct App {
     pub history: Option<HistoryPane>,
     /// The password typed so far, in a buffer of [`PASSWORD_BYTES`] that is never
     /// reallocated and is wiped on unlock, on quit and on drop.
-    pub password: Zeroizing<String>,
+    pub password: SecretInput,
     /// Whether the keystore is being decrypted.
     pub unlocking: bool,
     /// Why the last unlock failed.
@@ -694,7 +707,7 @@ impl App {
             frame: 0,
             logs,
             history: None,
-            password: Zeroizing::new(String::with_capacity(PASSWORD_BYTES)),
+            password: SecretInput::with_capacity(PASSWORD_BYTES),
             unlocking: false,
             unlock_error: None,
             waiting: WaitCounts::default(),
@@ -1157,7 +1170,7 @@ impl App {
     /// The name in the recipient field to resolve, marking it asked under a fresh request id:
     /// a name not asked yet, or one that failed at an earlier head. Only while the form is up.
     pub fn resolve_request(&mut self) -> Option<(EnsName, RequestId)> {
-        let Ok(Recipient::Name(name)) = parse_recipient(&self.form.to) else {
+        let Ok(Recipient::Name(name)) = parse_recipient(self.form.to.as_str()) else {
             self.form.resolution = None;
             return None;
         };
@@ -1190,7 +1203,7 @@ impl App {
     /// The node answered request `id`; applied only while it is the latest request and the
     /// recipient field still holds its name.
     pub fn resolved(&mut self, id: RequestId, result: Result<Address, String>) {
-        let Ok(Recipient::Name(typed)) = parse_recipient(&self.form.to) else {
+        let Ok(Recipient::Name(typed)) = parse_recipient(self.form.to.as_str()) else {
             return;
         };
         if let Some((asked, current, resolution)) = &mut self.form.resolution
@@ -1207,7 +1220,7 @@ impl App {
 
     /// The answer for the name in the recipient field, if one was asked.
     pub fn resolution(&self) -> Option<&Resolution> {
-        let Ok(Recipient::Name(name)) = parse_recipient(&self.form.to) else {
+        let Ok(Recipient::Name(name)) = parse_recipient(self.form.to.as_str()) else {
             return None;
         };
         self.form
@@ -1224,7 +1237,7 @@ impl App {
 
     /// The address the recipient field sends to, with the reason there is none yet.
     fn recipient(&self) -> Result<Address, String> {
-        match parse_recipient(&self.form.to)? {
+        match parse_recipient(self.form.to.as_str())? {
             Recipient::Address(address) => Ok(address),
             Recipient::Name(name) => {
                 if self.ens_resolver.is_none() {
@@ -1415,6 +1428,78 @@ impl App {
         }
     }
 
+    /// Handles bracketed paste text on the active text or secret input.
+    pub fn paste(&mut self, text: &str, _now: Instant) {
+        match self.screen {
+            Screen::Unlock if !self.unlocking => {
+                self.password.paste(text, false);
+            }
+            Screen::Confirm if !self.setup.saving => {
+                self.setup.input.paste(text, false);
+            }
+            Screen::Import if !self.setup.saving => {
+                self.setup.input.paste(text, true);
+            }
+            Screen::Existing if !self.setup.saving => {
+                self.setup.path.paste(text, |_| true);
+            }
+            Screen::WatchAddress if !self.setup.saving => {
+                self.setup.address.paste(text, |_| true);
+            }
+            Screen::Password if !self.setup.saving => match self.setup.entry {
+                Entry::First => {
+                    self.password.paste(text, false);
+                }
+                Entry::Again => {
+                    self.setup.again.paste(text, false);
+                }
+            },
+            Screen::Ready => {
+                self.quit_armed = false;
+                if self.history_shown() {
+                    return;
+                }
+                if self.form.picker.is_some() {
+                    let assets = self.assets();
+                    if let Some(picker) = self.form.picker.as_mut()
+                        && picker.filter.paste(text, |_| true)
+                        && let Some(&first) = picker.matches(&assets).first()
+                    {
+                        picker.highlighted = first;
+                    }
+                    return;
+                }
+                match self.form.field {
+                    Field::Amount => {
+                        if self.form.amount.paste(text, is_amount_char) {
+                            self.form.amount_error = None;
+                        }
+                    }
+                    Field::To => {
+                        if self.form.to.paste(text, |_| true) {
+                            self.form.to_error = None;
+                        }
+                    }
+                    Field::Token => {}
+                }
+            }
+            Screen::Unlock
+            | Screen::Menu
+            | Screen::Backup
+            | Screen::Confirm
+            | Screen::Import
+            | Screen::Existing
+            | Screen::Password
+            | Screen::WatchAddress
+            | Screen::Waiting
+            | Screen::Excited
+            | Screen::Watching
+            | Screen::Paused
+            | Screen::Review
+            | Screen::Sending => {}
+        }
+    }
+
     /// Scrolls Watching by one address, up to showing only the last.
     fn watching_key(&mut self, key: Key) {
         match key {
@@ -1424,12 +1509,18 @@ impl App {
             }
             Key::Char(_)
             | Key::Backspace
+            | Key::Delete
             | Key::EraseWord
             | Key::EraseAll
+            | Key::KillToEnd
             | Key::Enter
             | Key::Esc
             | Key::Left
-            | Key::Right => {}
+            | Key::Right
+            | Key::WordLeft
+            | Key::WordRight
+            | Key::Home
+            | Key::End => {}
         }
     }
 
@@ -1440,7 +1531,7 @@ impl App {
 
     fn unlock_key(&mut self, key: Option<Key>, ctrl_c: bool, tab: bool) -> Option<Action> {
         if ctrl_c || key == Some(Key::Esc) {
-            self.password.zeroize();
+            self.password.clear();
             return Some(Action::Quit);
         }
         if self.unlocking {
@@ -1451,7 +1542,7 @@ impl App {
         }
         let key = key?;
         if key != Key::Enter {
-            edit(&mut self.password, key, |_| true, PASSWORD_BYTES);
+            edit_secret(&mut self.password, key);
             return None;
         }
         if self.password.is_empty() {
@@ -1464,7 +1555,7 @@ impl App {
     fn setup_key(&mut self, key: Option<Key>, ctrl_c: bool) -> Option<Action> {
         if ctrl_c || self.screen == Screen::Menu && key == Some(Key::Esc) {
             self.setup.discard();
-            self.password.zeroize();
+            self.password.clear();
             return Some(Action::Quit);
         }
         if self.setup.saving {
@@ -1473,7 +1564,7 @@ impl App {
         let key = key?;
         if key == Key::Esc {
             self.setup.discard();
-            self.password.zeroize();
+            self.password.clear();
             self.screen = if self.screen == Screen::WatchAddress {
                 self.address_back
             } else {
@@ -1510,7 +1601,7 @@ impl App {
     /// run watches an address, else the prompt asks for one.
     fn watch(&mut self) -> Option<Action> {
         self.setup.discard();
-        self.password.zeroize();
+        self.password.clear();
         self.unlock_error = None;
         self.notice = None;
         if self.watched.is_empty() {
@@ -1524,10 +1615,10 @@ impl App {
 
     fn watch_address_key(&mut self, key: Key) -> Option<Action> {
         if key != Key::Enter {
-            edit(&mut self.setup.address, key, |_| true, usize::MAX);
+            edit_text(&mut self.setup.address, key, |_| true);
             return None;
         }
-        match parse_watched(&self.setup.address) {
+        match parse_watched(self.setup.address.as_str()) {
             Ok(address) => {
                 self.setup.discard();
                 self.watched.push((address, Balances::default()));
@@ -1564,18 +1655,24 @@ impl App {
             }
             Key::Char(_)
             | Key::Backspace
+            | Key::Delete
             | Key::EraseWord
             | Key::EraseAll
+            | Key::KillToEnd
             | Key::Esc
             | Key::Left
-            | Key::Right => {}
+            | Key::Right
+            | Key::WordLeft
+            | Key::WordRight
+            | Key::Home
+            | Key::End => {}
         }
         None
     }
 
     fn confirm_key(&mut self, key: Key) {
         if key != Key::Enter {
-            edit(&mut self.setup.input, key, |_| true, SECRET_BYTES);
+            edit_secret(&mut self.setup.input, key);
             return;
         }
         let at = self.setup.asked[self.setup.asking];
@@ -1584,8 +1681,8 @@ impl App {
             .phrase
             .as_ref()
             .and_then(|phrase| phrase.split(' ').nth(at))
-            .is_some_and(|word| word.eq_ignore_ascii_case(self.setup.input.trim()));
-        self.setup.input.zeroize();
+            .is_some_and(|word| word.eq_ignore_ascii_case(self.setup.input.as_str().trim()));
+        self.setup.input.clear();
         if !right {
             self.setup.error = Some(format!(
                 "that is not word {}; check what you wrote down",
@@ -1604,11 +1701,11 @@ impl App {
 
     fn import_key(&mut self, key: Key) {
         if key != Key::Enter {
-            edit(&mut self.setup.input, key, |_| true, SECRET_BYTES);
+            edit_secret(&mut self.setup.input, key);
             return;
         }
-        let parsed = wallet::parse(&self.setup.input);
-        self.setup.input.zeroize();
+        let parsed = wallet::parse(self.setup.input.as_str());
+        self.setup.input.clear();
         match parsed {
             Ok(secret) => {
                 self.setup.secret = Some(secret);
@@ -1620,7 +1717,7 @@ impl App {
 
     fn existing_key(&mut self, key: Key) -> Option<Action> {
         if key != Key::Enter {
-            edit(&mut self.setup.path, key, |_| true, usize::MAX);
+            edit_text(&mut self.setup.path, key, |_| true);
             return None;
         }
         match self.keystore_path() {
@@ -1638,7 +1735,7 @@ impl App {
 
     /// The typed keystore path, absolute or under `~/`, if a file is there.
     fn keystore_path(&self) -> Result<PathBuf, String> {
-        let text = self.setup.path.trim();
+        let text = self.setup.path.as_str().trim();
         if text.is_empty() {
             return Err("enter the keystore's path".to_owned());
         }
@@ -1665,7 +1762,7 @@ impl App {
         match (key, self.setup.entry) {
             (Key::Down, Entry::First) => return self.password_key(Key::Enter),
             (Key::Up, Entry::Again) => {
-                self.setup.again.zeroize();
+                self.setup.again.clear();
                 self.setup.entry = Entry::First;
                 return None;
             }
@@ -1675,13 +1772,13 @@ impl App {
                     Entry::First => &mut self.password,
                     Entry::Again => &mut self.setup.again,
                 };
-                edit(field, key, |_| true, PASSWORD_BYTES);
+                edit_secret(field, key);
                 return None;
             }
         }
         match self.setup.entry {
-            Entry::First if self.password.chars().count() < PASSWORD_MIN_CHARS => {
-                self.password.zeroize();
+            Entry::First if self.password.as_str().chars().count() < PASSWORD_MIN_CHARS => {
+                self.password.clear();
                 self.setup.error = Some(format!(
                     "a password needs at least {PASSWORD_MIN_CHARS} characters"
                 ));
@@ -1692,10 +1789,10 @@ impl App {
             }
             Entry::Again => {
                 let same = self.password.as_str() == self.setup.again.as_str();
-                self.setup.again.zeroize();
+                self.setup.again.clear();
                 self.setup.entry = Entry::First;
                 if !same {
-                    self.password.zeroize();
+                    self.password.clear();
                     self.setup.error =
                         Some("the passwords do not match; enter them again".to_owned());
                     return None;
@@ -1708,16 +1805,15 @@ impl App {
         None
     }
 
-    /// The typed password, to decrypt the keystore with while [`App::unlocking`]. It comes
-    /// back through [`App::return_password`].
+    /// Copies the typed password into a fixed-capacity zeroizing buffer for keystore decryption
+    /// or encryption, immediately wiping the input while keeping its backing allocation intact.
     pub fn take_password(&mut self) -> Zeroizing<String> {
-        std::mem::take(&mut self.password)
+        self.password.take_string()
     }
 
-    /// Wipes the password buffer after decrypting and keeps it for the next attempt.
+    /// Wipes the handed-out password buffer after decrypting or saving.
     pub fn return_password(&mut self, mut password: Zeroizing<String>) {
         password.zeroize();
-        self.password = password;
     }
 
     fn quit(&mut self) -> Option<Action> {
@@ -1753,31 +1849,38 @@ impl App {
                 };
                 self.form.choose(assets[(at + step) % assets.len()]);
             }
-            Key::Char(_) | Key::Backspace | Key::EraseWord | Key::EraseAll => {
-                match self.form.field {
-                    Field::Amount => {
-                        let amount =
-                            |c: char| c.is_ascii_digit() || matches!(c, '.' | 'm' | 'a' | 'x');
-                        if edit(&mut self.form.amount, key, amount, usize::MAX) {
-                            self.form.amount_error = None;
-                        }
+            Key::Char(_)
+            | Key::Backspace
+            | Key::Delete
+            | Key::EraseWord
+            | Key::EraseAll
+            | Key::KillToEnd
+            | Key::Left
+            | Key::Right
+            | Key::WordLeft
+            | Key::WordRight
+            | Key::Home
+            | Key::End => match self.form.field {
+                Field::Amount => {
+                    if edit_text(&mut self.form.amount, key, is_amount_char) {
+                        self.form.amount_error = None;
                     }
-                    Field::To => {
-                        if edit(&mut self.form.to, key, |c| !c.is_control(), usize::MAX) {
-                            self.form.to_error = None;
-                        }
-                    }
-                    Field::Token => {}
                 }
-            }
+                Field::To => {
+                    if edit_text(&mut self.form.to, key, |c| !c.is_control()) {
+                        self.form.to_error = None;
+                    }
+                }
+                Field::Token => {}
+            },
             Key::Enter if self.form.field == Field::Token => {
                 self.form.picker = Some(Picker {
-                    filter: String::new(),
+                    filter: TextInput::new(),
                     highlighted: self.form.asset,
                 });
             }
             Key::Enter => self.submit(),
-            Key::Left | Key::Right | Key::Esc => {}
+            Key::Esc => {}
         }
     }
 
@@ -1797,8 +1900,19 @@ impl App {
                     picker.highlighted = asset;
                 }
             }
-            Key::Char(_) | Key::Backspace | Key::EraseWord | Key::EraseAll => {
-                if edit(&mut picker.filter, key, |_| true, usize::MAX)
+            Key::Char(_)
+            | Key::Backspace
+            | Key::Delete
+            | Key::EraseWord
+            | Key::EraseAll
+            | Key::KillToEnd
+            | Key::Left
+            | Key::Right
+            | Key::WordLeft
+            | Key::WordRight
+            | Key::Home
+            | Key::End => {
+                if edit_text(&mut picker.filter, key, |_| true)
                     && let Some(&first) = picker.matches(&assets).first()
                 {
                     picker.highlighted = first;
@@ -1812,13 +1926,12 @@ impl App {
                 }
             }
             Key::Esc => self.form.picker = None,
-            Key::Left | Key::Right => {}
         }
     }
 
     fn review_key(&mut self, key: Key) -> Option<Action> {
         match key {
-            Key::Char('y') => {
+            Key::Char('y' | 'Y') => {
                 let review = self.review.take_if(|review| review.refused.is_none())?;
                 self.sending = Some(Sending {
                     draft: review.draft,
@@ -1830,20 +1943,26 @@ impl App {
                 self.screen = Screen::Sending;
                 Some(Action::Send(review.draft, review.fee))
             }
-            Key::Char('n') | Key::Esc => {
+            Key::Char('n' | 'N') | Key::Esc => {
                 self.review = None;
                 self.screen = self.form_screen();
                 None
             }
             Key::Char(_)
             | Key::Backspace
+            | Key::Delete
             | Key::EraseWord
             | Key::EraseAll
+            | Key::KillToEnd
             | Key::Enter
             | Key::Up
             | Key::Down
             | Key::Left
-            | Key::Right => None,
+            | Key::Right
+            | Key::WordLeft
+            | Key::WordRight
+            | Key::Home
+            | Key::End => None,
         }
     }
 
@@ -1887,7 +2006,7 @@ impl App {
         let (Ok(_), Ok(()), Some(Ok(quoted))) = (to, amount, quoted) else {
             return;
         };
-        let name = match parse_recipient(&self.form.to) {
+        let name = match parse_recipient(self.form.to.as_str()) {
             Ok(Recipient::Name(name)) => Some(name),
             Ok(Recipient::Address(_)) | Err(_) => None,
         };
@@ -1902,8 +2021,8 @@ impl App {
 
     /// The amount field parsed for the chosen asset.
     fn amount(&self) -> Result<Amount, String> {
-        let text = self.form.amount.trim();
-        if text == "max" {
+        let text = self.form.amount.as_str().trim();
+        if text.eq_ignore_ascii_case("max") {
             return Ok(Amount::Max);
         }
         let asset = self.form.asset;
@@ -1986,22 +2105,30 @@ impl App {
 enum Key {
     Char(char),
     Backspace,
+    Delete,
     EraseWord,
     EraseAll,
+    KillToEnd,
     Enter,
     Esc,
     Up,
     Down,
     Left,
     Right,
+    WordLeft,
+    WordRight,
+    Home,
+    End,
 }
 
 impl Key {
     /// The key a terminal key event means here: Tab moves like Down; Ctrl+H is Backspace
     /// (crossterm decodes the ^H byte some terminals send for Backspace as Ctrl+H); Ctrl+W,
-    /// Alt+Backspace and Ctrl+Backspace erase a word and Ctrl+U the whole field. `None` for keys the TUI
-    /// ignores, among them every other character typed with Ctrl but not Alt (Ctrl+Alt is
-    /// how AltGr characters arrive, so those type).
+    /// Alt+Backspace and Ctrl+Backspace erase a word; Ctrl+U clears the field; Ctrl+K erases
+    /// to end of line; Ctrl+A/Home and Ctrl+E/End jump to ends; Ctrl+D/Delete deletes forward;
+    /// Ctrl/Alt+Left/Right and Alt+B/Alt+F jump by word. `None` for keys the TUI ignores,
+    /// among them every other character typed with Ctrl but not Alt (Ctrl+Alt is how AltGr
+    /// characters arrive, so those type).
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "crossterm has many keys the TUI ignores"
@@ -2010,22 +2137,39 @@ impl Key {
         let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
         let alt = event.modifiers.contains(KeyModifiers::ALT);
         Some(match event.code {
-            KeyCode::Char('w') if ctrl && !alt => Self::EraseWord,
+            KeyCode::Char('a') if ctrl && !alt => Self::Home,
+            KeyCode::Char('d') if ctrl && !alt => Self::Delete,
+            KeyCode::Char('e') if ctrl && !alt => Self::End,
             KeyCode::Char('h') if ctrl && !alt => Self::Backspace,
+            KeyCode::Char('k') if ctrl && !alt => Self::KillToEnd,
             KeyCode::Char('u') if ctrl && !alt => Self::EraseAll,
+            KeyCode::Char('w') if ctrl && !alt => Self::EraseWord,
             KeyCode::Char(_) if ctrl && !alt => return None,
+            KeyCode::Char('b') if alt && !ctrl => Self::WordLeft,
+            KeyCode::Char('f') if alt && !ctrl => Self::WordRight,
             KeyCode::Char(c) => Self::Char(c),
             KeyCode::Backspace if ctrl || alt => Self::EraseWord,
             KeyCode::Backspace => Self::Backspace,
+            KeyCode::Delete => Self::Delete,
+            KeyCode::Home => Self::Home,
+            KeyCode::End => Self::End,
             KeyCode::Enter => Self::Enter,
             KeyCode::Esc => Self::Esc,
             KeyCode::Up | KeyCode::BackTab => Self::Up,
             KeyCode::Down | KeyCode::Tab => Self::Down,
+            KeyCode::Left if ctrl || alt => Self::WordLeft,
+            KeyCode::Right if ctrl || alt => Self::WordRight,
             KeyCode::Left => Self::Left,
             KeyCode::Right => Self::Right,
             _ => return None,
         })
     }
+}
+
+/// Whether `c` is accepted in the form's amount field: decimal digits, `.`, or case-insensitive
+/// `max`.
+const fn is_amount_char(c: char) -> bool {
+    c.is_ascii_digit() || matches!(c, '.' | 'm' | 'a' | 'x' | 'M' | 'A' | 'X')
 }
 
 /// The amount field: a number, or everything that can be sent.
@@ -2044,33 +2188,74 @@ pub fn show(amount: U256, asset: Asset) -> String {
     )
 }
 
-/// Edits the text field `buffer` with `key`, saying whether its text changed: types a
-/// character `accepts` while the text stays within `capacity` bytes, or erases the last
-/// character, the last word (trailing spaces, then the characters back to the space before
-/// them), or everything. Erased bytes are overwritten, since they would otherwise stay in
-/// the buffer's spare capacity; that writes within the capacity, so it never reallocates.
-fn edit(buffer: &mut String, key: Key, accepts: impl Fn(char) -> bool, capacity: usize) -> bool {
-    let len = buffer.len();
-    let keep = match key {
-        Key::Char(c) => {
-            let typed = accepts(c) && len + c.len_utf8() <= capacity;
-            if typed {
-                buffer.push(c);
-            }
-            return typed;
+/// Edits `input` with `key`, returning whether its text changed.
+fn edit_text(input: &mut TextInput, key: Key, accepts: impl Fn(char) -> bool) -> bool {
+    match key {
+        Key::Char(c) if accepts(c) => {
+            input.insert(c);
+            true
         }
-        Key::Backspace => buffer.char_indices().next_back().map_or(0, |(at, _)| at),
-        Key::EraseWord => buffer
-            .trim_end()
-            .trim_end_matches(|c: char| !c.is_whitespace())
-            .len(),
-        Key::EraseAll => 0,
-        Key::Enter | Key::Esc | Key::Up | Key::Down | Key::Left | Key::Right => len,
-    };
-    buffer.truncate(keep);
-    buffer.extend(std::iter::repeat_n('\0', len - keep));
-    buffer.truncate(keep);
-    keep < len
+        Key::Char(_) | Key::Enter | Key::Esc | Key::Up | Key::Down => false,
+        Key::Backspace => input.backspace(),
+        Key::Delete => input.delete(),
+        Key::EraseWord => input.erase_word(),
+        Key::EraseAll => input.clear(),
+        Key::KillToEnd => input.erase_to_end(),
+        Key::Left => {
+            input.move_left();
+            false
+        }
+        Key::Right => {
+            input.move_right();
+            false
+        }
+        Key::WordLeft => {
+            input.move_word_left();
+            false
+        }
+        Key::WordRight => {
+            input.move_word_right();
+            false
+        }
+        Key::Home => {
+            input.move_home();
+            false
+        }
+        Key::End => {
+            input.move_end();
+            false
+        }
+    }
+}
+
+/// Edits `input` with `key`, returning whether its bytes changed.
+/// Word-jump keys are ignored so cursor navigation never leaks word boundaries in secrets.
+fn edit_secret(input: &mut SecretInput, key: Key) -> bool {
+    match key {
+        Key::Char(c) => input.insert(c),
+        Key::Backspace => input.backspace(),
+        Key::Delete => input.delete(),
+        Key::EraseWord => input.erase_word(),
+        Key::EraseAll => input.clear(),
+        Key::KillToEnd => input.erase_to_end(),
+        Key::Left => {
+            input.move_left();
+            false
+        }
+        Key::Right => {
+            input.move_right();
+            false
+        }
+        Key::Home => {
+            input.move_home();
+            false
+        }
+        Key::End => {
+            input.move_end();
+            false
+        }
+        Key::WordLeft | Key::WordRight | Key::Enter | Key::Esc | Key::Up | Key::Down => false,
+    }
 }
 
 /// The recipient field as an address or a name, with the reason it cannot be sent to.
@@ -2229,7 +2414,7 @@ mod tests {
         press(&mut app, KeyCode::Backspace);
         typed(&mut app, "abc");
         assert_eq!(app.password.len(), 256);
-        assert!(app.password.ends_with("éab"));
+        assert!(app.password.as_str().ends_with("éab"));
         assert_eq!(press(&mut app, KeyCode::Esc), Some(Action::Quit));
         assert!(app.password.is_empty());
     }
@@ -2264,6 +2449,21 @@ mod tests {
                 KeyModifiers::CONTROL,
                 Some(Key::Backspace),
             ),
+            (KeyCode::Char('a'), KeyModifiers::CONTROL, Some(Key::Home)),
+            (KeyCode::Char('e'), KeyModifiers::CONTROL, Some(Key::End)),
+            (KeyCode::Char('d'), KeyModifiers::CONTROL, Some(Key::Delete)),
+            (
+                KeyCode::Char('k'),
+                KeyModifiers::CONTROL,
+                Some(Key::KillToEnd),
+            ),
+            (KeyCode::Delete, none, Some(Key::Delete)),
+            (KeyCode::Home, none, Some(Key::Home)),
+            (KeyCode::End, none, Some(Key::End)),
+            (KeyCode::Left, KeyModifiers::CONTROL, Some(Key::WordLeft)),
+            (KeyCode::Right, KeyModifiers::CONTROL, Some(Key::WordRight)),
+            (KeyCode::Char('b'), alt, Some(Key::WordLeft)),
+            (KeyCode::Char('f'), alt, Some(Key::WordRight)),
             (KeyCode::Char('x'), KeyModifiers::CONTROL, None),
             (KeyCode::Char('w'), none, Some(Key::Char('w'))),
             (KeyCode::Backspace, none, Some(Key::Backspace)),
@@ -2284,9 +2484,10 @@ mod tests {
     #[test]
     fn erasing_a_word_takes_trailing_spaces_and_the_word_before_them() {
         let edited = |text: &str, key| {
-            let mut buffer = text.to_owned();
-            let changed = edit(&mut buffer, key, |_| true, usize::MAX);
-            (buffer, changed)
+            let mut buffer = TextInput::new();
+            buffer.set(text);
+            let changed = edit_text(&mut buffer, key, |_| true);
+            (buffer.as_str().to_owned(), changed)
         };
         let erased = |text: &str| (text.to_owned(), true);
         assert_eq!(
@@ -2304,11 +2505,11 @@ mod tests {
             assert_eq!(edited("", key), (String::new(), false));
         }
 
-        let mut buffer = "ab".to_owned();
-        assert!(!edit(&mut buffer, Key::Char('c'), |c| c != 'c', usize::MAX));
-        assert!(!edit(&mut buffer, Key::Char('d'), |_| true, 2));
-        assert!(edit(&mut buffer, Key::Char('d'), |c| c != 'c', 3));
-        assert_eq!(buffer, "abd");
+        let mut buffer = TextInput::new();
+        buffer.set("ab");
+        assert!(!edit_text(&mut buffer, Key::Char('c'), |c| c != 'c'));
+        assert!(edit_text(&mut buffer, Key::Char('d'), |c| c != 'c'));
+        assert_eq!(buffer.as_str(), "abd");
     }
 
     #[test]
@@ -3192,7 +3393,7 @@ mod tests {
         assert_eq!(app.key(ctrl('u')), None);
         let assets = app.assets();
         let picker = app.form.picker.as_ref().unwrap();
-        assert_eq!(picker.filter, "");
+        assert_eq!(picker.filter.as_str(), "");
         assert_eq!(picker.matches(&assets), assets);
         assert_eq!(picker.highlighted, Asset::Eth);
     }
@@ -3931,7 +4132,7 @@ mod tests {
             assert_eq!(press(&mut app, KeyCode::Enter), None, "{text}");
             assert_eq!(app.setup.error.as_deref(), Some(expected), "{text}");
             assert_eq!(app.screen, Screen::WatchAddress);
-            assert_eq!(app.setup.address, text);
+            assert_eq!(app.setup.address.as_str(), text);
         }
         app.setup.address.clear();
         typed(&mut app, "0x3499ddf9e66b53ca484554d5309bf32521aae5a7");
@@ -3954,7 +4155,7 @@ mod tests {
         assert_eq!(press(&mut app, KeyCode::Esc), None);
         assert_eq!(app.screen, Screen::Menu);
         assert_eq!(app.setup.choice, Choice::Watch);
-        assert_eq!(app.setup.address, "");
+        assert_eq!(app.setup.address.as_str(), "");
         assert_eq!(press(&mut app, KeyCode::Esc), Some(Action::Quit));
     }
 
@@ -4034,10 +4235,10 @@ mod tests {
         ] {
             assert_eq!(press(&mut app, code), None);
         }
-        app.form.amount = "1".to_owned();
-        app.form.to = "weihan.eth".to_owned();
+        app.form.amount.set("1");
+        app.form.to.set("weihan.eth");
         assert_eq!(app.resolve_request(), None);
-        app.form.to = BOB.to_owned();
+        app.form.to.set(BOB);
         assert_eq!(app.estimate_request(), None);
         assert_eq!(app.screen, Screen::Watching);
     }
@@ -4172,7 +4373,7 @@ mod tests {
         assert!(app.history.is_none() && !app.history_shown());
         app.form.field = Field::To;
         press(&mut app, KeyCode::Char('h'));
-        assert_eq!(app.form.to, "h");
+        assert_eq!(app.form.to.as_str(), "h");
     }
 
     #[test]
@@ -4452,5 +4653,115 @@ mod tests {
         assert_eq!(app.screen, Screen::Review);
         press(&mut app, KeyCode::Char('h'));
         assert!(!history_open(&app));
+    }
+
+    #[test]
+    fn uppercase_max_and_review_y_n_are_accepted() {
+        let mut app = ready(Network::Sepolia);
+        submit(&mut app, "MAX", BOB, Ok(FEE));
+        assert_eq!(app.screen, Screen::Review);
+        let review = app.review.as_ref().expect("MAX submits to review");
+        assert_eq!(review.draft.amount, eth(3_000) - FEE.max_cost());
+        assert_eq!(press(&mut app, KeyCode::Char('N')), None);
+        assert_eq!(app.screen, Screen::Ready);
+
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Review);
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('Y')),
+            Some(Action::Send(..))
+        ));
+        assert_eq!(app.screen, Screen::Sending);
+    }
+
+    #[test]
+    fn cursor_navigation_and_mid_string_editing_work_in_to_and_password_fields() {
+        let mut app = ready(Network::Sepolia);
+        app.form.field = Field::To;
+        typed(&mut app, "wei.eth");
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
+        typed(&mut app, "han");
+        assert_eq!(app.form.to.as_str(), "weihan.eth");
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.form.to.as_str(), "weihaneth");
+        press(&mut app, KeyCode::Char('.'));
+        assert_eq!(app.form.to.as_str(), "weihan.eth");
+        app.key(ctrl('a'));
+        app.key(ctrl('k'));
+        assert_eq!(app.form.to.as_str(), "");
+
+        // Word-jump works on text inputs but is ignored on secret inputs.
+        typed(&mut app, "alpha beta");
+        app.key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        app.key(ctrl('d'));
+        assert_eq!(app.form.to.as_str(), "alpha eta");
+        app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        typed(&mut app, "!");
+        assert_eq!(app.form.to.as_str(), "alpha eta!");
+
+        let mut unlock = App::new(Network::Sepolia, SEPOLIA_ID, REGISTRY, false);
+        typed(&mut unlock, "one two");
+        unlock.key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        unlock.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        // Cursor stays at the end because word-jump is disabled on secrets.
+        press(&mut unlock, KeyCode::Char('3'));
+        assert_eq!(unlock.password.as_str(), "one two3");
+        press(&mut unlock, KeyCode::Left);
+        press(&mut unlock, KeyCode::Backspace);
+        assert_eq!(unlock.password.as_str(), "one tw3");
+        unlock.key(ctrl('a'));
+        press(&mut unlock, KeyCode::Delete);
+        assert_eq!(unlock.password.as_str(), "ne tw3");
+        unlock.key(ctrl('e'));
+        press(&mut unlock, KeyCode::Char('!'));
+        assert_eq!(unlock.password.as_str(), "ne tw3!");
+    }
+
+    #[test]
+    fn paste_handles_multiline_import_phrases_form_fields_and_picker() {
+        let now = Instant::now();
+        let mut setup = setting_up(None);
+        setup.screen = Screen::Import;
+        setup.paste(
+            "test test test test\ntest test test test\r\ntest test test junk\n",
+            now,
+        );
+        assert_eq!(press(&mut setup, KeyCode::Enter), None);
+        assert_eq!(setup.screen, Screen::Password);
+        assert!(setup.setup.error.is_none());
+
+        setup.paste("hunter22\r\n", now);
+        assert_eq!(press(&mut setup, KeyCode::Enter), None);
+        setup.paste("hunter22\n", now);
+        assert_eq!(press(&mut setup, KeyCode::Enter), Some(Action::Save));
+
+        let mut app = ready(Network::Sepolia);
+        app.form.amount_error = Some("stale".to_owned());
+        app.paste("  1.25 ETH\n", now);
+        assert_eq!(app.form.amount.as_str(), "1.25");
+        assert_eq!(app.form.amount_error, None);
+
+        app.form.field = Field::To;
+        app.form.to_error = Some("stale".to_owned());
+        app.paste(&format!("{BOB}\r\n"), now);
+        assert_eq!(app.form.to.as_str(), BOB);
+        assert_eq!(app.form.to_error, None);
+
+        app.form.field = Field::Token;
+        press(&mut app, KeyCode::Enter);
+        app.paste("tk\n", now);
+        let picker = app.form.picker.as_ref().unwrap();
+        assert_eq!(picker.filter.as_str(), "tk");
+        assert_eq!(picker.highlighted, Asset::Token(TKN));
+        press(&mut app, KeyCode::Esc);
+
+        // History overlay suppresses paste onto the underlying form.
+        let mut hist = with_history(ready(Network::Sepolia));
+        press(&mut hist, KeyCode::Char('h'));
+        hist.paste("123", now);
+        assert_eq!(hist.form.amount.as_str(), "");
     }
 }

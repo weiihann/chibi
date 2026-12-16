@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod cat;
+pub mod input;
 pub mod theme;
 pub mod transfer;
 pub mod view;
@@ -144,10 +145,27 @@ fn open<B: Backend, E>(
         .inspect_err(|_| restore())
 }
 
-/// Opens the terminal with ratatui, replacing its panic hook, which writes to stdout and so
-/// can block behind the render thread, with one that only leaves raw mode.
+/// Opens the terminal with ratatui, enables bracketed paste, and replaces ratatui's panic
+/// hook (which writes to stdout and can block behind the render thread) with one that only
+/// leaves raw mode.
 fn init() -> io::Result<ratatui::DefaultTerminal> {
-    hook_releasing(ratatui::try_init, release_raw)
+    hook_releasing(
+        || {
+            let terminal = ratatui::try_init()?;
+            crossterm::execute!(io::stdout(), crossterm::event::EnableBracketedPaste)?;
+            Ok(terminal)
+        },
+        release_raw,
+    )
+}
+
+/// Disables bracketed paste and restores the terminal on normal exit.
+///
+/// Never called from [`release_raw`] or the panic hook, because writing to stdout can block
+/// behind a stalled render thread.
+fn restore() {
+    let _ = crossterm::execute!(io::stdout(), crossterm::event::DisableBracketedPaste);
+    ratatui::restore();
 }
 
 /// Runs `open`, then replaces whatever panic hook it installed with one that calls `release`
@@ -289,7 +307,7 @@ pub fn run(
     if wallet == Wallet::Setup {
         app.setup(process_env("HOME").map(PathBuf::from));
     }
-    let terminal = open(init, ratatui::restore).wrap_err("cannot open the terminal UI")?;
+    let terminal = open(init, restore).wrap_err("cannot open the terminal UI")?;
     (app.width, app.height) = crossterm::terminal::size().unwrap_or_default();
     let (input_tx, input) = mpsc::unbounded_channel();
     let reader = thread::spawn(move || read_input(&input_tx));
@@ -356,15 +374,27 @@ pub fn run(
     rendered.and(result)
 }
 
+/// Drops key-release events while forwarding presses, repeats, pastes, and resizes.
+fn forward_event(event: Event) -> Option<Event> {
+    if let Event::Key(key) = &event {
+        match key.kind {
+            KeyEventKind::Press | KeyEventKind::Repeat => {}
+            KeyEventKind::Release => return None,
+        }
+    }
+    Some(event)
+}
+
 /// Forwards terminal input until the UI drops its receiver.
 fn read_input(input: &mpsc::UnboundedSender<Event>) {
     while !input.is_closed() {
         match event::poll(KEY_POLL) {
             Ok(false) => {}
             Ok(true) => match event::read() {
-                Ok(Event::Key(key)) if key.kind != KeyEventKind::Press => {}
                 Ok(event) => {
-                    if input.send(event).is_err() {
+                    if let Some(event) = forward_event(event)
+                        && input.send(event).is_err()
+                    {
                         return;
                     }
                 }
@@ -429,14 +459,18 @@ impl Ui<'_> {
                 _ = &mut shutdown => return Ok(None),
                 () = self.views.closed() => eyre::bail!("the terminal UI stopped drawing"),
             };
-            if let Some(Event::Resize(width, height)) = event {
-                (self.app.width, self.app.height) = (width, height);
-            }
-            let Some(Event::Key(key)) = event else {
-                if event.is_none() {
-                    return Ok(None);
+            let key = match event {
+                None => return Ok(None),
+                Some(Event::Resize(width, height)) => {
+                    (self.app.width, self.app.height) = (width, height);
+                    continue;
                 }
-                continue;
+                Some(Event::Paste(text)) => {
+                    self.app.paste(&text, Instant::now());
+                    continue;
+                }
+                Some(Event::Key(key)) => key,
+                Some(Event::FocusGained | Event::FocusLost | Event::Mouse(_)) => continue,
             };
             match self.app.key(key) {
                 Some(Action::Unlock) => {
@@ -557,38 +591,43 @@ impl Ui<'_> {
                         }
                     }
                     Some(event) = self.input.recv() => {
-                        if let Event::Resize(width, height) = event {
-                            (self.app.width, self.app.height) = (width, height);
-                        }
-                        let Event::Key(key) = event else { continue };
-                        match self.app.key(key) {
-                            Some(Action::Quit) => {
-                                if let Some(quit) = quit.take() {
-                                    let _ = quit.send(());
-                                    self.app.notice = Some("shutting down...".to_owned());
-                                    node = None;
-                                    tasks.abort_all();
-                                }
+                        match event {
+                            Event::Resize(width, height) => {
+                                (self.app.width, self.app.height) = (width, height);
                             }
-                            Some(Action::Send(draft, fee)) => {
-                                if let (Some(node), Session::Wallet(signer)) = (node.clone(), &session) {
-                                    let signer = Arc::clone(signer);
-                                    tasks.spawn(async move {
-                                        let sent = transfer::send(&node, &signer, &draft, &fee)
-                                            .await
-                                            .map_err(|err| err.to_string());
-                                        Done::Sent(sent)
-                                    });
-                                }
+                            Event::Paste(text) => {
+                                self.app.paste(&text, Instant::now());
                             }
-                            Some(
-                                Action::Unlock
-                                | Action::Save
-                                | Action::Open(_)
-                                | Action::Watch
-                                | Action::Record(_),
-                            )
-                            | None => {}
+                            Event::Key(key) => match self.app.key(key) {
+                                Some(Action::Quit) => {
+                                    if let Some(quit) = quit.take() {
+                                        let _ = quit.send(());
+                                        self.app.notice = Some("shutting down...".to_owned());
+                                        node = None;
+                                        tasks.abort_all();
+                                    }
+                                }
+                                Some(Action::Send(draft, fee)) => {
+                                    if let (Some(node), Session::Wallet(signer)) = (node.clone(), &session) {
+                                        let signer = Arc::clone(signer);
+                                        tasks.spawn(async move {
+                                            let sent = transfer::send(&node, &signer, &draft, &fee)
+                                                .await
+                                                .map_err(|err| err.to_string());
+                                            Done::Sent(sent)
+                                        });
+                                    }
+                                }
+                                Some(
+                                    Action::Unlock
+                                    | Action::Save
+                                    | Action::Open(_)
+                                    | Action::Watch
+                                    | Action::Record(_),
+                                )
+                                | None => {}
+                            },
+                            Event::FocusGained | Event::FocusLost | Event::Mouse(_) => {}
                         }
                     }
                     Some(finished) = tasks.join_next() => match finished {
@@ -1131,5 +1170,105 @@ mod tests {
             read_history(dir.path(), 11_155_111, &reader).unwrap(),
             empty
         );
+    }
+
+    #[test]
+    fn forward_event_keeps_key_press_repeat_and_paste_and_drops_release() {
+        let press = Event::Key(crossterm::event::KeyEvent::new_with_kind(
+            KeyCode::Backspace,
+            crossterm::event::KeyModifiers::NONE,
+            KeyEventKind::Press,
+        ));
+        let repeat = Event::Key(crossterm::event::KeyEvent::new_with_kind(
+            KeyCode::Backspace,
+            crossterm::event::KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        let release = Event::Key(crossterm::event::KeyEvent::new_with_kind(
+            KeyCode::Backspace,
+            crossterm::event::KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ));
+        let paste = Event::Paste("0xdeadbeef".to_owned());
+
+        assert_eq!(forward_event(press.clone()), Some(press));
+        assert_eq!(forward_event(repeat.clone()), Some(repeat));
+        assert_eq!(forward_event(release), None);
+        assert_eq!(forward_event(paste.clone()), Some(paste));
+    }
+
+    #[tokio::test]
+    async fn session_forwards_bracketed_paste_to_the_unlock_prompt() {
+        let app = App::new(Network::Sepolia, 11_155_111, &[], false);
+        let (views, _latest) = watch::channel(View::new(&app, Vec::new(), Instant::now()));
+        let (input_tx, input) = mpsc::unbounded_channel();
+        let logs = LogBuffer::default();
+        let mut ui = Ui {
+            views,
+            app,
+            input,
+            logs: &logs,
+        };
+        input_tx
+            .send(Event::Paste("hunter2\r\n".to_owned()))
+            .unwrap();
+        drop(input_tx);
+        let outcome = ui
+            .session(
+                Wallet::Keystore(PathBuf::from("/nonexistent")),
+                Path::new("/nonexistent/config.toml"),
+            )
+            .await
+            .unwrap();
+        assert!(outcome.is_none());
+        assert_eq!(ui.app.password.as_str(), "hunter2");
+    }
+
+    #[tokio::test]
+    async fn drive_forwards_bracketed_paste_to_the_active_form_field() {
+        let signer = PrivateKeySigner::from_slice(&[0x42; 32]).unwrap();
+        let mut app = App::new(Network::Sepolia, 11_155_111, &[], false);
+        app.unlocked(Ok(signer.address()));
+        let now = Instant::now();
+        app.startup(Startup::Serving, now);
+        app.tick(now + app::EXCITED_FOR);
+        app.health(100, 1);
+        assert_eq!(app.screen, app::Screen::Ready);
+
+        let (views, _latest) = watch::channel(View::new(&app, Vec::new(), now));
+        let (input_tx, input) = mpsc::unbounded_channel();
+        let logs = LogBuffer::default();
+        let mut ui = Ui {
+            views,
+            app,
+            input,
+            logs: &logs,
+        };
+        let progress = watch::Sender::new(Startup::Serving);
+        let startup = progress.subscribe();
+        let (quit, quit_rx) = oneshot::channel();
+        let (_node_tx, node_rx) = oneshot::channel::<Node<chibi_node::fixture::FixturePeers>>();
+        let task = tokio::spawn(async move {
+            let _ = quit_rx.await;
+            Ok(())
+        });
+        input_tx.send(Event::Paste("0.25\n".to_owned())).unwrap();
+        input_tx
+            .send(Event::Key(KeyCode::Char('q').into()))
+            .unwrap();
+        let node_task = NodeTask {
+            task,
+            startup,
+            node: node_rx,
+            quit,
+        };
+        ui.drive(
+            node_task,
+            Session::Wallet(Arc::new(signer)),
+            Path::new("/nonexistent"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ui.app.form.amount.as_str(), "0.25");
     }
 }

@@ -16,6 +16,7 @@ use super::app::{
     Screen, SendState, show,
 };
 use super::cat::{self, Pose};
+use super::input::{SecretInput, TextInput};
 use super::theme::Theme;
 use super::transfer::{Asset, Fee};
 use crate::activity::{self, AMOUNT_COLUMNS, Cells, DetailLine, format_units};
@@ -1229,13 +1230,12 @@ fn confirm(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
         second + 1
     )));
     lines.push(Line::default());
-    lines.push(Line::from(vec![
-        Span::styled(
-            format!("word {}  ", app.setup.asked[app.setup.asking] + 1),
-            theme.label_focused(),
-        ),
-        Span::raw(mask(&app.setup.input)),
-    ]));
+    let mut spans = vec![Span::styled(
+        format!("word {}  ", app.setup.asked[app.setup.asking] + 1),
+        theme.label_focused(),
+    )];
+    spans.extend(secret_spans(&app.setup.input, !app.setup.saving, theme));
+    lines.push(Line::from(spans));
     setup_error(app, lines, theme);
 }
 
@@ -1244,10 +1244,9 @@ fn import(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
         "type or paste a private key (64 hex digits) or a recovery phrase (12 or 24 words)",
     ));
     lines.push(Line::default());
-    lines.push(Line::from(vec![
-        Span::styled("secret  ", theme.label_focused()),
-        Span::raw(mask(&app.setup.input)),
-    ]));
+    let mut spans = vec![Span::styled("secret  ", theme.label_focused())];
+    spans.extend(secret_spans(&app.setup.input, !app.setup.saving, theme));
+    lines.push(Line::from(spans));
     setup_error(app, lines, theme);
 }
 
@@ -1256,10 +1255,9 @@ fn existing(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
         "the path of an encrypted JSON keystore, absolute or starting with ~/",
     ));
     lines.push(Line::default());
-    lines.push(Line::from(vec![
-        Span::styled("path  ", theme.label_focused()),
-        Span::raw(app.setup.path.clone()),
-    ]));
+    let mut spans = vec![Span::styled("path  ", theme.label_focused())];
+    spans.extend(text_spans(&app.setup.path, !app.setup.saving, None, theme));
+    lines.push(Line::from(spans));
     setup_error(app, lines, theme);
 }
 
@@ -1268,10 +1266,14 @@ fn watch_address(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
         "the address to watch: 0x and 40 hex digits, checksummed or all lowercase",
     ));
     lines.push(Line::default());
-    lines.push(Line::from(vec![
-        Span::styled("address  ", theme.label_focused()),
-        Span::raw(app.setup.address.clone()),
-    ]));
+    let mut spans = vec![Span::styled("address  ", theme.label_focused())];
+    spans.extend(text_spans(
+        &app.setup.address,
+        !app.setup.saving,
+        None,
+        theme,
+    ));
+    lines.push(Line::from(spans));
     setup_error(app, lines, theme);
 }
 
@@ -1280,7 +1282,7 @@ fn new_password(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
         "choose a password to encrypt the keystore with, at least 8 characters",
     ));
     lines.push(Line::default());
-    let field = |entry: Entry, label: &str, text: &str| {
+    let field = |entry: Entry, label: &str, input: &SecretInput| {
         let focused = app.setup.entry == entry;
         let marker = if focused { "▸" } else { " " };
         let style = if focused {
@@ -1288,10 +1290,9 @@ fn new_password(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
         } else {
             theme.label()
         };
-        Line::from(vec![
-            Span::styled(format!("{marker} {label:<9} "), style),
-            Span::raw(mask(text)),
-        ])
+        let mut spans = vec![Span::styled(format!("{marker} {label:<9} "), style)];
+        spans.extend(secret_spans(input, focused && !app.setup.saving, theme));
+        Line::from(spans)
     };
     lines.push(field(Entry::First, "password", &app.password));
     lines.push(field(Entry::Again, "again", &app.setup.again));
@@ -1310,18 +1311,86 @@ fn setup_error(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
     }
 }
 
-/// One `*` per character typed.
-fn mask(text: &str) -> String {
-    "*".repeat(text.chars().count())
+/// Spans for a [`TextInput`] with a caret when `focused` and an optional dim placeholder when
+/// empty.
+fn text_spans(
+    input: &TextInput,
+    focused: bool,
+    placeholder: Option<&'static str>,
+    theme: Theme,
+) -> Vec<Span<'static>> {
+    if input.is_empty() {
+        if let Some(hint) = placeholder {
+            if focused {
+                let mut chars = hint.chars();
+                if let Some(first) = chars.next() {
+                    let rest = chars.as_str();
+                    let mut spans = vec![Span::styled(
+                        first.to_string(),
+                        theme.muted().patch(theme.cursor()),
+                    )];
+                    if !rest.is_empty() {
+                        spans.push(Span::styled(rest.to_owned(), theme.muted()));
+                    }
+                    return spans;
+                }
+            }
+            return vec![Span::styled(hint.to_owned(), theme.muted())];
+        }
+        return if focused {
+            vec![Span::styled(" ", theme.cursor())]
+        } else {
+            Vec::new()
+        };
+    }
+    if !focused {
+        return vec![Span::raw(input.as_str().to_owned())];
+    }
+    let (before, at, after) = input.parts();
+    let mut spans = Vec::with_capacity(3);
+    if !before.is_empty() {
+        spans.push(Span::raw(before.to_owned()));
+    }
+    match at {
+        Some(ch) => spans.push(Span::styled(ch.to_string(), theme.cursor())),
+        None => spans.push(Span::styled(" ", theme.cursor())),
+    }
+    if !after.is_empty() {
+        spans.push(Span::raw(after.to_owned()));
+    }
+    spans
+}
+
+/// Spans for a [`SecretInput`], built solely from star counts so no secret bytes ever reach
+/// [`View`].
+fn secret_spans(input: &SecretInput, focused: bool, theme: Theme) -> Vec<Span<'static>> {
+    let (before, at_cursor, after) = input.masked_parts();
+    if !focused {
+        let total = before + usize::from(at_cursor) + after;
+        return if total == 0 {
+            Vec::new()
+        } else {
+            vec![Span::raw("*".repeat(total))]
+        };
+    }
+    let mut spans = Vec::with_capacity(3);
+    if before > 0 {
+        spans.push(Span::raw("*".repeat(before)));
+    }
+    let caret = if at_cursor { "*" } else { " " };
+    spans.push(Span::styled(caret, theme.cursor()));
+    if after > 0 {
+        spans.push(Span::raw("*".repeat(after)));
+    }
+    spans
 }
 
 fn unlock(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
     lines.push(Line::raw("unlock your keystore to send from it"));
     lines.push(Line::default());
-    lines.push(Line::from(vec![
-        Span::styled("password  ", theme.label_focused()),
-        Span::raw(mask(&app.password)),
-    ]));
+    let mut spans = vec![Span::styled("password  ", theme.label_focused())];
+    spans.extend(secret_spans(&app.password, !app.unlocking, theme));
+    lines.push(Line::from(spans));
     if app.unlocking {
         lines.push(Line::styled("unlocking...", theme.muted()));
     }
@@ -1344,7 +1413,7 @@ fn form(app: &App, rows: &mut Vec<Row>, theme: Theme) -> usize {
         ],
     });
     let asset = app.form.asset;
-    let field = |name: Field, label: &str, values: Vec<Span<'static>>| {
+    let field_label = |name: Field, label: &str| {
         let focused = app.form.field == name;
         let marker = if focused { "▸" } else { " " };
         let style = if focused {
@@ -1352,11 +1421,15 @@ fn form(app: &App, rows: &mut Vec<Row>, theme: Theme) -> usize {
         } else {
             theme.label()
         };
-        Row::Form {
-            label: Span::styled(format!("{marker} {label:<7} "), style),
-            values,
-        }
+        Span::styled(format!("{marker} {label:<7} "), style)
     };
+    let input_row =
+        |name: Field, label: &str, input: &TextInput, placeholder: Option<&'static str>| {
+            let focused = app.form.field == name && app.form.picker.is_none();
+            let mut spans = vec![field_label(name, label)];
+            spans.extend(text_spans(input, focused, placeholder, theme));
+            Row::Text(Line::from(spans))
+        };
     let mut token = vec![
         Span::styled(format!("< {} >", asset.symbol()), theme.accent()),
         Span::raw(balance(app.balance(asset), asset)),
@@ -1369,16 +1442,25 @@ fn form(app: &App, rows: &mut Vec<Row>, theme: Theme) -> usize {
         token.push(Span::styled(TOKENS_UNPROVEN, dim));
     }
     let token_row = rows.len();
-    rows.push(field(Field::Token, "token", token));
-    rows.push(field(
+    rows.push(Row::Form {
+        label: field_label(Field::Token, "token"),
+        values: token,
+    });
+    rows.push(input_row(
         Field::Amount,
         "amount",
-        vec![Span::raw(app.form.amount.clone())],
+        &app.form.amount,
+        Some("0.00 or max"),
     ));
     if let Some(error) = &app.form.amount_error {
         rows.push(Row::Text(error_line(error, theme)));
     }
-    rows.push(field(Field::To, "to", vec![Span::raw(app.form.to.clone())]));
+    let to_placeholder = if app.ens_resolver.is_some() {
+        Some("0x… or name.eth")
+    } else {
+        Some("0x…")
+    };
+    rows.push(input_row(Field::To, "to", &app.form.to, to_placeholder));
     if let Some(error) = &app.form.to_error {
         rows.push(Row::Text(error_line(error, theme)));
     } else {
@@ -1476,12 +1558,11 @@ fn picker_popup(app: &App, below: usize, theme: Theme) -> Option<Popup> {
     if rows.is_empty() {
         rows.push(Line::styled("no token matches", theme.muted()));
     }
+    let mut filter_spans = vec![Span::styled("filter  ", theme.label())];
+    filter_spans.extend(text_spans(&picker.filter, true, None, theme));
     Some(Popup {
         below,
-        filter: Line::from(vec![
-            Span::styled("filter  ", theme.label()),
-            Span::raw(picker.filter.clone()),
-        ]),
+        filter: Line::from(filter_spans),
         rows,
         highlighted,
         hint: app
@@ -2196,7 +2277,7 @@ mod tests {
     #[test]
     fn unlock_masks_the_password() {
         let mut app = App::new(Network::Sepolia, 11_155_111, REGISTRY, false);
-        app.password.push_str("hunter2");
+        app.password.paste("hunter2", false);
         let shown = screen(&app, &[]);
         assert!(shown.contains("password  *******"), "{shown}");
         assert!(!shown.contains("hunter2"), "{shown}");
@@ -2392,7 +2473,7 @@ mod tests {
     fn the_to_row_shows_a_name_resolving_then_its_address_or_why_not() {
         let mut app = ready();
         app.form.field = Field::To;
-        app.form.to = "weihan.eth".to_owned();
+        app.form.to.set("weihan.eth");
         let weihan = EnsName::parse("weihan.eth").unwrap();
         let (asked, id) = app.resolve_request().unwrap();
         assert_eq!(asked, weihan);
@@ -2411,7 +2492,7 @@ mod tests {
         );
 
         let offchain = "offchain.eth is served offchain, which chibi does not follow";
-        app.form.to = "offchain.eth".to_owned();
+        app.form.to.set("offchain.eth");
         let (_, id) = app.resolve_request().unwrap();
         app.resolved(id, Err(offchain.to_owned()));
         let buffer = drawn(&app, &[], 120, 40);
@@ -2632,7 +2713,7 @@ mod tests {
         assert!(!shown.contains("choose a token"), "{shown}");
 
         app.form.picker = Some(Picker {
-            filter: String::new(),
+            filter: TextInput::new(),
             highlighted: app.assets()[2],
         });
         let open = drawn(&app, &[], 120, 40);
@@ -2664,8 +2745,10 @@ mod tests {
             }
         }
 
+        let mut filter = TextInput::new();
+        filter.set("dai");
         app.form.picker = Some(Picker {
-            filter: "dai".to_owned(),
+            filter,
             highlighted: Asset::Eth,
         });
         let shown = sized(&app, &[], 120, 40);
@@ -2677,7 +2760,7 @@ mod tests {
     fn the_token_list_fits_a_tiny_terminal() {
         let mut app = on_the_token_row();
         app.form.picker = Some(Picker {
-            filter: String::new(),
+            filter: TextInput::new(),
             highlighted: Asset::Eth,
         });
         for (width, height) in [(20, 8), (3, 2), (1, 1), (120, 5)] {
@@ -2716,8 +2799,8 @@ mod tests {
                 "          4.019083742425574983 ETH",
                 "▸ token   < ETH >   4.019083742425574983 ETH   Enter to choose",
                 "          more tokens appear once their balances are proven",
-                "  amount",
-                "  to",
+                "  amount  0.00 or max",
+                "  to      0x… or name.eth",
             ],
             "{rows:#?}"
         );
@@ -2735,7 +2818,7 @@ mod tests {
             [
                 "  from    0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025   4.019083742425574983 ETH",
                 "▸ token   < ETH >   4.019083742425574983 ETH   Enter to choose   more tokens appear once their balances are proven",
-                "  amount",
+                "  amount  0.00 or max",
             ],
             "{rows:#?}"
         );
@@ -2746,7 +2829,7 @@ mod tests {
             [
                 "  from    0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025   4.019083742425574983 ETH",
                 "▸ token   < ETH >   4.019083742425574983 ETH   Enter to choose",
-                "  amount",
+                "  amount  0.00 or max",
             ],
             "{rows:#?}"
         );
@@ -2810,7 +2893,7 @@ mod tests {
             "{rows:#?}"
         );
         app.form.picker = Some(Picker {
-            filter: String::new(),
+            filter: TextInput::new(),
             highlighted: app.assets()[2],
         });
         let open = drawn(&app, &[], 80, 24);
@@ -2853,7 +2936,7 @@ mod tests {
         app.notice = Some("a notice".to_owned());
         let closed = drawn(&app, &[], 120, 10);
         app.form.picker = Some(Picker {
-            filter: String::new(),
+            filter: TextInput::new(),
             highlighted: app.assets()[2],
         });
         let open = drawn(&app, &[], 120, 10);
@@ -2915,7 +2998,7 @@ mod tests {
         app.form.field = Field::Token;
         let closed = drawn(&app, &[], 120, 13);
         app.form.picker = Some(Picker {
-            filter: String::new(),
+            filter: TextInput::new(),
             highlighted: app.assets()[7],
         });
         let open = drawn(&app, &[], 120, 13);
@@ -3076,7 +3159,7 @@ mod tests {
         app.screen = Screen::Confirm;
         app.setup.phrase = Some(zeroize::Zeroizing::new(ANVIL_PHRASE.to_owned()));
         app.setup.asked = [2, 8];
-        app.setup.input.push_str("tset");
+        app.setup.input.paste("tset", false);
         let shown = screen(&app, &[]);
         assert!(
             shown.contains("confirm your recovery phrase: enter words 3 and 9"),
@@ -3093,15 +3176,15 @@ mod tests {
     fn secret_and_password_fields_never_render_their_text() {
         let mut app = setting_up();
         app.screen = Screen::Import;
-        app.setup.input.push_str("deadbeef");
+        app.setup.input.paste("deadbeef", false);
         let shown = screen(&app, &[]);
         assert!(shown.contains("secret  ********"), "{shown}");
         assert!(!shown.contains("deadbeef"), "{shown}");
 
         app.setup.input.clear();
         app.screen = Screen::Password;
-        app.password.push_str("hunter22");
-        app.setup.again.push_str("hunter2");
+        app.password.paste("hunter22", false);
+        app.setup.again.paste("hunter2", false);
         app.setup.entry = Entry::Again;
         let shown = screen(&app, &[]);
         assert!(shown.contains("  password  ********"), "{shown}");
@@ -4215,11 +4298,11 @@ mod tests {
 
         form.form.to_error = None;
         form.form.asset = Asset::Token(TKN);
-        form.form.to = TKN.address.to_checksum(None);
+        form.form.to.set(TKN.address.to_checksum(None));
         assert_zero_color("ready-warning", &form, &logs);
 
         form.form.picker = Some(Picker {
-            filter: String::new(),
+            filter: TextInput::new(),
             highlighted: Asset::Eth,
         });
         assert_zero_color("picker", &form, &logs);
@@ -4307,7 +4390,9 @@ mod tests {
 
         // Grow the widest form row beyond `from` while still leaving room for the 32-col cat.
         app.form.field = Field::To;
-        app.form.to = "a-very-long-subname.of-an-ethereum-name.example.eth.test.domain".to_owned();
+        app.form
+            .to
+            .set("a-very-long-subname.of-an-ethereum-name.example.eth.test.domain");
         let after = drawn(&app, &[], 120, 40);
         assert_eq!(cat_cells(&after), cat_before);
     }
@@ -4317,7 +4402,7 @@ mod tests {
         let mut app = on_the_token_row();
         app.color_profile = ColorProfile::TrueColor;
         app.form.picker = Some(Picker {
-            filter: String::new(),
+            filter: TextInput::new(),
             highlighted: app.assets()[2],
         });
         let buffer = drawn(&app, &[], 120, 40);
@@ -4461,6 +4546,116 @@ mod tests {
             end_col(header, "Fee"),
             end_col(row0, "<0.000001"),
             "{header}\n{row0}"
+        );
+    }
+
+    #[test]
+    fn empty_form_fields_show_dim_placeholders_and_focused_caret() {
+        let mut app = ready();
+        app.color_profile = ColorProfile::TrueColor;
+        let buffer = drawn(&app, &[], 120, 40);
+        let shown = inside(&app, &[], 120, 40);
+        assert!(shown.contains("▸ amount  0.00 or max"), "{shown}");
+        assert!(shown.contains("  to      0x… or name.eth"), "{shown}");
+
+        let amount_y = (0..40)
+            .find(|&y| row_from(&buffer, 0, y).contains("▸ amount"))
+            .unwrap();
+        let caret_x = (0..120)
+            .find(|&x| row_from(&buffer, x, amount_y).starts_with("0.00 or max"))
+            .unwrap();
+        assert!(
+            buffer[(caret_x, amount_y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(buffer[(caret_x, amount_y)].modifier.contains(Modifier::DIM));
+        assert!(
+            buffer[(caret_x + 1, amount_y)]
+                .modifier
+                .contains(Modifier::DIM)
+        );
+        assert!(
+            !buffer[(caret_x + 1, amount_y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+
+        let mut hoodi = App::new(Network::Hoodi, 560_048, &[], false);
+        hoodi.unlocked(Ok(SENDER));
+        let now = Instant::now();
+        hoodi.startup(Startup::Serving, now);
+        hoodi.tick(now + EXCITED_FOR);
+        hoodi.health(100, 1);
+        let shown = inside(&hoodi, &[], 120, 40);
+        assert!(shown.contains("  to      0x…"), "{shown}");
+        assert!(!shown.contains("name.eth"), "{shown}");
+    }
+
+    #[test]
+    fn caret_highlights_the_character_under_cursor_in_text_and_masked_secret_inputs() {
+        let mut app = ready();
+        app.color_profile = ColorProfile::TrueColor;
+        app.form.field = Field::To;
+        app.form.to.set("weihan.eth");
+        app.form.to.move_home();
+        app.form.to.move_right();
+        app.form.to.move_right();
+        app.form.to.move_right();
+        let buffer = drawn(&app, &[], 120, 40);
+        let to_y = (0..40)
+            .find(|&y| row_from(&buffer, 0, y).contains("▸ to"))
+            .unwrap();
+        let start_x = (0..120)
+            .find(|&x| row_from(&buffer, x, to_y).starts_with("weihan.eth"))
+            .unwrap();
+        assert!(
+            !buffer[(start_x + 2, to_y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert_eq!(buffer[(start_x + 3, to_y)].symbol(), "h");
+        assert!(
+            buffer[(start_x + 3, to_y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            !buffer[(start_x + 4, to_y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+
+        let mut unlock = App::new(Network::Sepolia, 11_155_111, REGISTRY, false);
+        unlock.color_profile = ColorProfile::TrueColor;
+        unlock.password.paste("s3cr3t!", false);
+        unlock.password.move_left();
+        unlock.password.move_left();
+        let view = View::new(&unlock, Vec::new(), Instant::now());
+        let debug = format!("{view:?}");
+        assert!(!debug.contains("s3cr3t!"), "{debug}");
+        let buffer = drawn(&unlock, &[], 120, 40);
+        let pw_y = (0..40)
+            .find(|&y| row_from(&buffer, 0, y).contains("password"))
+            .unwrap();
+        let stars_x = (0..120)
+            .find(|&x| row_from(&buffer, x, pw_y).starts_with("*******"))
+            .unwrap();
+        assert!(
+            !buffer[(stars_x + 4, pw_y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert_eq!(buffer[(stars_x + 5, pw_y)].symbol(), "*");
+        assert!(
+            buffer[(stars_x + 5, pw_y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert!(
+            !buffer[(stars_x + 6, pw_y)]
+                .modifier
+                .contains(Modifier::REVERSED)
         );
     }
 }

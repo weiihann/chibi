@@ -192,7 +192,6 @@ impl Theme {
     }
 
     /// Text input caret style.
-    #[allow(dead_code, reason = "used by cursor input rendering")]
     pub const fn cursor(self) -> Style {
         match self.profile {
             ColorProfile::TrueColor | ColorProfile::Ansi16 | ColorProfile::Plain => {
