@@ -32,7 +32,10 @@ use tokio::time::MissedTickBehavior;
 use tracing_subscriber::fmt::MakeWriter;
 use zeroize::Zeroizing;
 
-use self::app::{Action, App, Balances, CAT_FRAME, HistoryLines, HistoryPane, QuoteId, ResolveId};
+use self::app::{
+    Action, App, Balances, CAT_FRAME, HistoryLines, HistoryPane, Notice, NoticeKind, QuoteId,
+    ResolveId,
+};
 use self::transfer::{Quoted, UnlockError};
 use self::view::View;
 use self::wallet::Saved;
@@ -413,6 +416,7 @@ pub fn run(
                 _ = quit_rx => Ok("the TUI's quit key"),
             }
         };
+        let rpc_url = served.url().to_owned();
         let task = tokio::spawn(run::serve(
             node_config,
             served,
@@ -428,6 +432,7 @@ pub fn run(
             startup,
             node,
             quit,
+            rpc_url: Some(rpc_url),
         };
         ui.drive(node_task, session, &data_dir).await
     });
@@ -482,6 +487,8 @@ struct NodeTask<P: Peers> {
     node: oneshot::Receiver<Node<P>>,
     /// Shuts the node down as a signal does.
     quit: oneshot::Sender<()>,
+    /// The JSON-RPC URL advertised once the node anchors and serves.
+    rpc_url: Option<String>,
 }
 
 /// The UI's state, its input and log, and the channel to the render thread.
@@ -692,6 +699,7 @@ impl Ui<'_> {
             mut startup,
             node: mut node_rx,
             quit,
+            mut rpc_url,
         } = node_task;
         let mut quit = Some(quit);
         let mut startup_open = true;
@@ -706,10 +714,7 @@ impl Ui<'_> {
         let ui: eyre::Result<eyre::Result<()>> = async {
             loop {
                 self.draw()?;
-                let deadline = self
-                    .app
-                    .next_deadline()
-                    .filter(|_| node.is_some() || self.app.screen == app::Screen::Excited);
+                let deadline = self.app.next_deadline();
                 tokio::select! {
                     joined = &mut serving => {
                         return Ok(match joined {
@@ -725,6 +730,21 @@ impl Ui<'_> {
                         node_pending = false;
                         if quit.is_some() {
                             node = started.ok();
+                            if let Some(started_node) = &node {
+                                self.app.telemetry.rpc_url = rpc_url.take();
+                                let health = started_node.health();
+                                self.app.health_at(
+                                    health.head.number,
+                                    health.peers,
+                                    health.state_peers,
+                                    now(),
+                                );
+                                self.app.pinned(
+                                    health.pinned.held,
+                                    health.pinned.total,
+                                    health.seeded,
+                                );
+                            }
                         }
                     }
                     Some(event) = self.input.recv() => {
@@ -739,7 +759,10 @@ impl Ui<'_> {
                                 Some(Action::Quit) => {
                                     if let Some(quit) = quit.take() {
                                         let _ = quit.send(());
-                                        self.app.notice = Some("shutting down...".to_owned());
+                                        self.app.notice = Some(Notice::persistent(
+                                            NoticeKind::Info,
+                                            "shutting down...",
+                                        ));
                                         node = None;
                                         tasks.abort_all();
                                     }
@@ -772,7 +795,7 @@ impl Ui<'_> {
                         Ok(Done::History(account, lines)) => self.app.history_read(account, lines),
                         Ok(Done::Estimated(id, quoted)) => self.app.estimated(id, quoted),
                         Ok(Done::Resolved(id, resolved)) => self.app.resolved(id, resolved, now()),
-                        Ok(Done::Sent(sent)) => self.app.sent(sent),
+                        Ok(Done::Sent(sent)) => self.app.sent_at(sent, now()),
                         Err(err) if err.is_cancelled() => {}
                         Err(err) => return Err(err).wrap_err("a TUI task failed"),
                     },
@@ -791,7 +814,12 @@ impl Ui<'_> {
                         self.app.tick(at);
                         if let Some(node) = &node {
                             let health = node.health();
-                            self.app.health_at(health.head.number, health.state_peers, at);
+                            self.app.health_at(
+                                health.head.number,
+                                health.peers,
+                                health.state_peers,
+                                at,
+                            );
                             self.app.pinned(
                                 health.pinned.held,
                                 health.pinned.total,
@@ -814,7 +842,7 @@ impl Ui<'_> {
                             if let Some(hash) = self.app.tracking()
                                 && let Some(tracked) = transfer::track(node, hash)
                             {
-                                self.app.tracked(tracked);
+                                self.app.tracked_at(tracked, at);
                             }
                         }
                     }
@@ -1150,6 +1178,7 @@ mod tests {
             startup,
             node: node_rx,
             quit,
+            rpc_url: Some("http://127.0.0.1:8545".to_owned()),
         };
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -1158,7 +1187,10 @@ mod tests {
         .await
         .expect("the UI ends while the terminal blocks")
         .unwrap();
-        assert_eq!(ui.app.notice.as_deref(), Some("shutting down..."));
+        assert_eq!(
+            ui.app.notice.as_ref().map(|n| n.text.as_str()),
+            Some("shutting down...")
+        );
         assert!(Disk::running(dir.path()).unwrap().is_none());
 
         drop(ui);
@@ -1405,6 +1437,7 @@ mod tests {
             startup,
             node: node_rx,
             quit,
+            rpc_url: None,
         };
         ui.drive(
             node_task,
@@ -1624,8 +1657,8 @@ mod tests {
         assert!(
             ui.app
                 .notice
-                .as_deref()
-                .is_some_and(|n| n.contains("could not record")),
+                .as_ref()
+                .is_some_and(|n| n.text.contains("could not record")),
             "{:?}",
             ui.app.notice
         );

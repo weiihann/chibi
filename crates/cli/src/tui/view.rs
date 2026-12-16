@@ -13,8 +13,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
 
 use super::app::{
-    App, BACKUP_WARNING, Choice, Entry, Field, HistoryMode, PAUSED, ResolveState, SIDE_CAT_COLUMNS,
-    Screen, SendState, UnlockOrigin, show,
+    App, BACKUP_WARNING, Choice, Entry, Field, HistoryMode, NoticeKind, PAUSED, ResolveState,
+    SIDE_CAT_COLUMNS, Screen, SendState, Sending, UnlockOrigin, show,
 };
 use super::cat::{self, Pose};
 use super::input::{SecretInput, TextInput};
@@ -91,6 +91,81 @@ const SAD: [&str; 4] = ["  /\\_/\\", " ( ;.; )", "  > ^ <", " (\")_(\")"];
 /// Braille spinner frames shown while scrypt unlocks or encrypts a keystore.
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
+/// Hint appended to persistent dismissible notices when it fits on one line.
+const DISMISS_HINT: &str = " · Esc dismiss";
+
+/// A footer shortcut: keycap label and short action description.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyHint {
+    key: &'static str,
+    label: &'static str,
+}
+
+impl KeyHint {
+    const fn new(key: &'static str, label: &'static str) -> Self {
+        Self { key, label }
+    }
+
+    fn width(self) -> usize {
+        self.key.chars().count() + 1 + self.label.chars().count()
+    }
+}
+
+/// Telemetry and identity data used to budget card border titles against the rendered width.
+#[derive(Clone, Debug)]
+struct CardChrome {
+    network: String,
+    identity: HeaderIdentity,
+    status: HeaderStatus,
+    rpc_url: Option<String>,
+    pending_tx: bool,
+}
+
+/// Identity segment on the card's top-left border, degrading cleanly as width narrows.
+#[derive(Clone, Debug)]
+enum HeaderIdentity {
+    None,
+    Watching,
+    Account {
+        name: Option<String>,
+        full: String,
+        short: String,
+    },
+}
+
+/// Live telemetry segment on the card's top-right border.
+#[derive(Clone, Debug)]
+enum HeaderStatus {
+    Omitted,
+    Waiting {
+        peers: usize,
+    },
+    Anchoring {
+        peers: usize,
+    },
+    Paused {
+        peers: usize,
+    },
+    Proving {
+        head: u64,
+        held: usize,
+        total: usize,
+    },
+    Synced {
+        head: u64,
+        state_peers: usize,
+        peers: usize,
+    },
+}
+
+/// A rendered notice ready for draw-time layout.
+#[derive(Clone, Debug)]
+struct NoticeView {
+    kind: NoticeKind,
+    text: String,
+    dismissible: bool,
+}
+
 /// What the screen shows, built from the [`App`] on the control loop and drawn on the render
 /// thread. Passwords and typed secrets are already masked; the one secret it can hold is the
 /// new recovery phrase on Backup, gone with the next view sent.
@@ -98,12 +173,13 @@ const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '�
 pub struct View {
     theme: Theme,
     header: Line<'static>,
+    chrome: CardChrome,
     body: Body,
     /// The keys the footer names, packed into rows when drawn.
-    keys: &'static [&'static str],
+    keys: &'static [KeyHint],
     /// Whether the footer names `h history` before `l logs`.
     history_key: bool,
-    notice: Option<String>,
+    notice: Option<NoticeView>,
     /// The tail of the log buffer, oldest first, while the log pane is open.
     logs: Option<Vec<String>>,
 }
@@ -594,10 +670,11 @@ impl View {
         Self {
             theme,
             header: header_line(app, theme),
+            chrome: card_chrome(app),
             body: body(app, now, theme),
             keys: keys(app),
             history_key: app.history_key() && !app.history_shown(),
-            notice: app.notice.clone(),
+            notice: notice_view(app),
             logs: app.logs.then_some(logs),
         }
     }
@@ -627,7 +704,7 @@ pub fn draw(frame: &mut Frame<'_>, view: View) {
     let screen = frame.area();
     if let Some(card) = card(screen, pane) {
         frame.render_widget(Clear, card);
-        frame.render_widget(card_block(view.header, theme), card);
+        frame.render_widget(card_block(&view.chrome, card.width, theme), card);
     } else {
         frame.render_widget(
             Paragraph::new(view.header),
@@ -638,7 +715,10 @@ pub fn draw(frame: &mut Frame<'_>, view: View) {
         );
     }
     let area = inner(screen, pane);
-    let notice = view.notice.map(|text| notice_paragraph(text, theme));
+    let notice = view
+        .notice
+        .as_ref()
+        .map(|notice| notice_paragraph(notice, area.width, theme));
     let keys = with_history(view.keys, view.history_key);
     let (mut areas, mut footer) = split(area, &keys, notice.as_ref(), pane, theme);
     match view.body {
@@ -698,13 +778,275 @@ const fn log_pane(open: bool) -> u16 {
     if open { LOG_PANE_LINES + 2 } else { 0 }
 }
 
-/// The card's border, titled with `header`.
-fn card_block(header: Line<'static>, theme: Theme) -> Block<'static> {
-    Block::bordered()
+/// Extracts the identity, live telemetry, RPC URL, and pending-tx pill state for card borders.
+fn card_chrome(app: &App) -> CardChrome {
+    let identity = if app.watch_only() {
+        HeaderIdentity::Watching
+    } else if let Some(sender) = app.sender {
+        HeaderIdentity::Account {
+            name: app.balances.name.clone(),
+            full: sender.to_checksum(None),
+            short: activity::short(sender),
+        }
+    } else {
+        HeaderIdentity::None
+    };
+    let status = header_status(app);
+    let pending_tx =
+        app.screen != Screen::Sending && app.sending.as_ref().is_some_and(Sending::in_flight);
+    CardChrome {
+        network: app.network.to_string(),
+        identity,
+        status,
+        rpc_url: app.telemetry.rpc_url.clone(),
+        pending_tx,
+    }
+}
+
+/// Maps `app`'s screen and [`NodeTelemetry`](super::app::NodeTelemetry) to the top-right status.
+fn header_status(app: &App) -> HeaderStatus {
+    let t = &app.telemetry;
+    match app.screen {
+        Screen::Menu
+        | Screen::Backup
+        | Screen::Confirm
+        | Screen::Import
+        | Screen::Existing
+        | Screen::Password
+        | Screen::WatchAddress
+        | Screen::Unlock => HeaderStatus::Omitted,
+        Screen::Waiting => HeaderStatus::Waiting {
+            peers: app.waiting.peers,
+        },
+        Screen::Excited => {
+            if t.head == 0 {
+                HeaderStatus::Anchoring {
+                    peers: t.peers.max(app.waiting.peers),
+                }
+            } else if t.pinned_total > 0 && t.tokens_unproven() {
+                HeaderStatus::Proving {
+                    head: t.head,
+                    held: t.pinned_held,
+                    total: t.pinned_total,
+                }
+            } else {
+                HeaderStatus::Synced {
+                    head: t.head,
+                    state_peers: t.state_peers,
+                    peers: t.peers.max(t.state_peers),
+                }
+            }
+        }
+        Screen::Paused => HeaderStatus::Paused { peers: t.peers },
+        Screen::Ready | Screen::Watching | Screen::Review | Screen::Sending => {
+            if t.state_peers == 0 {
+                HeaderStatus::Paused { peers: t.peers }
+            } else if t.pinned_total > 0 && t.tokens_unproven() {
+                HeaderStatus::Proving {
+                    head: t.head,
+                    held: t.pinned_held,
+                    total: t.pinned_total,
+                }
+            } else {
+                HeaderStatus::Synced {
+                    head: t.head,
+                    state_peers: t.state_peers,
+                    peers: t.peers.max(t.state_peers),
+                }
+            }
+        }
+    }
+}
+
+/// The card's border with width-budgeted top and bottom telemetry titles.
+fn card_block(chrome: &CardChrome, card_width: u16, theme: Theme) -> Block<'static> {
+    let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme.border())
-        .title(header)
-        .padding(Padding::horizontal(1))
+        .padding(Padding::horizontal(1));
+    let budget = usize::from(card_width.saturating_sub(4));
+    let (top_left, top_right) = top_titles(chrome, budget, theme);
+    block = block.title_top(top_left.left_aligned());
+    if let Some(right) = top_right {
+        block = block.title_top(right.right_aligned());
+    }
+    let (bottom_left, bottom_right) = bottom_titles(chrome, budget, theme);
+    if let Some(left) = bottom_left {
+        block = block.title_bottom(left.left_aligned());
+    }
+    if let Some(right) = bottom_right {
+        block = block.title_bottom(right.right_aligned());
+    }
+    block
+}
+
+/// Candidate top-left titles from richest to shortest, tagged with whether the network is shown.
+fn top_left_candidates(chrome: &CardChrome, theme: Theme) -> Vec<(Line<'static>, bool)> {
+    let make = |tail: Option<String>| {
+        let mut spans = vec![Span::raw(" "), Span::styled("chibi", theme.brand())];
+        if let Some(tail) = tail {
+            spans.push(Span::raw(tail));
+        }
+        spans.push(Span::raw(" "));
+        Line::from(spans)
+    };
+    let net = &chrome.network;
+    let mut options = Vec::with_capacity(6);
+    match &chrome.identity {
+        HeaderIdentity::Account {
+            name: Some(name),
+            full,
+            short,
+        } => {
+            options.push((make(Some(format!(" · {net} · {name} · {full}"))), true));
+            options.push((make(Some(format!(" · {net} · {name} · {short}"))), true));
+            options.push((make(Some(format!(" · {net} · {name}"))), true));
+            options.push((make(Some(format!(" · {net} · {short}"))), true));
+        }
+        HeaderIdentity::Account {
+            name: None,
+            full,
+            short,
+        } => {
+            options.push((make(Some(format!(" · {net} · {full}"))), true));
+            options.push((make(Some(format!(" · {net} · {short}"))), true));
+        }
+        HeaderIdentity::Watching => {
+            options.push((make(Some(format!(" · {net} · watching"))), true));
+        }
+        HeaderIdentity::None => {}
+    }
+    options.push((make(Some(format!(" · {net}"))), true));
+    options.push((make(None), false));
+    options
+}
+
+/// Full and compact top-right status titles for `status`.
+fn status_titles(
+    status: &HeaderStatus,
+    theme: Theme,
+) -> (Option<Line<'static>>, Option<Line<'static>>) {
+    match *status {
+        HeaderStatus::Omitted => (None, None),
+        HeaderStatus::Waiting { peers } => (
+            Some(Line::styled(
+                format!(" ○ waiting · {peers}p "),
+                theme.muted(),
+            )),
+            Some(Line::styled(" ○ waiting ", theme.muted())),
+        ),
+        HeaderStatus::Anchoring { peers } => (
+            Some(Line::from(vec![
+                Span::styled(" ◐ ", theme.warning()),
+                Span::styled(format!("anchoring · {peers}p "), theme.muted()),
+            ])),
+            Some(Line::from(vec![
+                Span::styled(" ◐ ", theme.warning()),
+                Span::styled("anchoring ", theme.muted()),
+            ])),
+        ),
+        HeaderStatus::Paused { peers } => (
+            Some(Line::from(vec![
+                Span::styled(" ○ ", theme.warning()),
+                Span::styled("paused", theme.warning()),
+                Span::styled(format!(" · 0/{peers} snap "), theme.muted()),
+            ])),
+            Some(Line::styled(" ○ paused ", theme.warning())),
+        ),
+        HeaderStatus::Proving { head, held, total } => {
+            let grouped = activity::grouped(head);
+            (
+                Some(Line::from(vec![
+                    Span::styled(" ◐ ", theme.warning()),
+                    Span::raw(format!("#{grouped}")),
+                    Span::styled(format!(" · proving {held}/{total} "), theme.muted()),
+                ])),
+                Some(Line::from(vec![
+                    Span::styled(" ◐ ", theme.warning()),
+                    Span::raw(format!("#{grouped} ")),
+                ])),
+            )
+        }
+        HeaderStatus::Synced {
+            head,
+            state_peers,
+            peers,
+        } => {
+            let grouped = activity::grouped(head);
+            (
+                Some(Line::from(vec![
+                    Span::styled(" ● ", theme.verified()),
+                    Span::raw(format!("#{grouped}")),
+                    Span::styled(format!(" · {state_peers}/{peers} snap "), theme.muted()),
+                ])),
+                Some(Line::from(vec![
+                    Span::styled(" ● ", theme.verified()),
+                    Span::raw(format!("#{grouped} ")),
+                ])),
+            )
+        }
+    }
+}
+
+/// Selects the richest top-left and top-right titles that fit within `budget` without colliding.
+fn top_titles(
+    chrome: &CardChrome,
+    budget: usize,
+    theme: Theme,
+) -> (Line<'static>, Option<Line<'static>>) {
+    let (full_right, compact_right) = status_titles(&chrome.status, theme);
+    let left_options = top_left_candidates(chrome, theme);
+    for right in [full_right, compact_right].into_iter().flatten() {
+        let right_width = right.width();
+        if right_width > budget {
+            continue;
+        }
+        let left_budget = budget - right_width;
+        if let Some((left, _)) = left_options
+            .iter()
+            .find(|(line, has_network)| *has_network && line.width() <= left_budget)
+        {
+            return (left.clone(), Some(right));
+        }
+    }
+    let left = left_options
+        .into_iter()
+        .find(|(line, _)| line.width() <= budget)
+        .map_or_else(
+            || {
+                Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled("chibi", theme.brand()),
+                    Span::raw(" "),
+                ])
+            },
+            |(line, _)| line,
+        );
+    (left, None)
+}
+
+/// Selects the bottom-left RPC URL and bottom-right pending-tx pill that fit within `budget`.
+fn bottom_titles(
+    chrome: &CardChrome,
+    budget: usize,
+    theme: Theme,
+) -> (Option<Line<'static>>, Option<Line<'static>>) {
+    let left = chrome.rpc_url.as_ref().map(|url| {
+        Line::from(vec![
+            Span::styled(" rpc ", theme.muted()),
+            Span::styled(url.clone(), theme.info()),
+            Span::raw(" "),
+        ])
+    });
+    let right = chrome
+        .pending_tx
+        .then(|| Line::styled(" ◌ tx pending · t view ", theme.warning()));
+    match (left, right) {
+        (Some(l), Some(r)) if l.width() + r.width() <= budget => (Some(l), Some(r)),
+        (_, Some(r)) if r.width() <= budget => (None, Some(r)),
+        (Some(l), _) if l.width() <= budget => (Some(l), None),
+        _ => (None, None),
+    }
 }
 
 /// Where the screen draws on `screen` with a log pane `pane` rows tall: inside the card when
@@ -724,16 +1066,39 @@ fn inner(screen: Rect, pane: u16) -> Rect {
     }
 }
 
-/// The notice `text`, in the warning style and wrapped.
-fn notice_paragraph(text: String, theme: Theme) -> Paragraph<'static> {
-    Paragraph::new(Line::styled(text, theme.warning())).wrap(Wrap { trim: false })
+/// Builds [`NoticeView`] for `app`'s active notice.
+fn notice_view(app: &App) -> Option<NoticeView> {
+    let notice = app.notice.as_ref()?;
+    Some(NoticeView {
+        kind: notice.kind,
+        text: notice.text.clone(),
+        dismissible: notice.expires_at.is_none() && app.can_dismiss_notice(),
+    })
+}
+
+/// The notice styled by severity and wrapped, appending a dim `· Esc dismiss` hint when
+/// persistent, dismissible, and fitting on one line.
+fn notice_paragraph(notice: &NoticeView, width: u16, theme: Theme) -> Paragraph<'static> {
+    let style = match notice.kind {
+        NoticeKind::Info => theme.info(),
+        NoticeKind::Success => theme.verified(),
+        NoticeKind::Warn => theme.warning(),
+        NoticeKind::Error => theme.danger(),
+    };
+    let mut spans = vec![Span::styled(notice.text.clone(), style)];
+    if notice.dismissible
+        && notice.text.chars().count() + DISMISS_HINT.chars().count() <= usize::from(width)
+    {
+        spans.push(Span::styled(DISMISS_HINT, theme.muted()));
+    }
+    Paragraph::new(Line::from(spans)).wrap(Wrap { trim: false })
 }
 
 /// The body, notice, footer, and log pane areas of `area`, top to bottom, for `notice`, a
 /// log pane `pane` rows tall, and a footer naming `keys`, which it returns too.
 fn split(
     area: Rect,
-    keys: &[&'static str],
+    keys: &[KeyHint],
     notice: Option<&Paragraph<'_>>,
     pane: u16,
     theme: Theme,
@@ -985,9 +1350,9 @@ pub fn detail_end(app: &App) -> usize {
         return 0;
     };
     let pane = log_pane(app.logs);
-    let notice = app.notice.clone().map(|text| notice_paragraph(text, theme));
-    let keys = with_history(keys(app), app.history_key() && !app.history_shown());
     let area = inner(Rect::new(0, 0, app.width, app.height), pane);
+    let notice = notice_view(app).map(|notice| notice_paragraph(&notice, area.width, theme));
+    let keys = with_history(keys(app), app.history_key() && !app.history_shown());
     let ([body, ..], _) = split(area, &keys, notice.as_ref(), pane, theme);
     detail_last(laid_out(rows, body.width).len(), body)
 }
@@ -1167,7 +1532,7 @@ fn body(app: &App, now: Instant, theme: Theme) -> Body {
         }
         Screen::Watching => {
             let mut after = Vec::new();
-            if app.tokens_unproven {
+            if app.tokens_unproven() {
                 after.push(Row::Text(Line::default()));
                 after.push(Row::Text(Line::styled(
                     format!("  {TOKENS_UNPROVEN}"),
@@ -1465,7 +1830,7 @@ fn form(app: &App, rows: &mut Vec<Row>, theme: Theme) -> usize {
     if app.form.field == Field::Token {
         token.push(Span::styled("Enter to choose", dim));
     }
-    if app.tokens_unproven {
+    if app.tokens_unproven() {
         token.push(Span::styled(TOKENS_UNPROVEN, dim));
     }
     let token_row = rows.len();
@@ -1593,7 +1958,7 @@ fn picker_popup(app: &App, below: usize, theme: Theme) -> Option<Popup> {
         rows,
         highlighted,
         hint: app
-            .tokens_unproven
+            .tokens_unproven()
             .then(|| Line::styled(TOKENS_UNPROVEN, theme.muted())),
     })
 }
@@ -1732,6 +2097,96 @@ fn review(app: &App, theme: Theme) -> Body {
     }
 }
 
+/// Visual state of one step in the `Sending` lifecycle stepper.
+#[derive(Clone, Copy)]
+enum StepStatus {
+    Done,
+    Active,
+    Pending,
+    Failed,
+    Warned,
+}
+
+impl StepStatus {
+    const fn glyph(self) -> &'static str {
+        match self {
+            Self::Done => "✓",
+            Self::Active => "●",
+            Self::Pending => "○",
+            Self::Failed | Self::Warned => "✕",
+        }
+    }
+
+    const fn style(self, theme: Theme) -> Style {
+        match self {
+            Self::Done => theme.verified(),
+            Self::Active => theme.accent(),
+            Self::Pending => theme.muted(),
+            Self::Failed => theme.danger(),
+            Self::Warned => theme.warning(),
+        }
+    }
+}
+
+/// The 4-step lifecycle stepper line for `state`.
+fn stepper_line(state: &SendState, theme: Theme) -> Line<'static> {
+    let steps: [(StepStatus, &'static str); 4] = match state {
+        SendState::Signing => [
+            (StepStatus::Active, "Sign"),
+            (StepStatus::Pending, "Broadcast"),
+            (StepStatus::Pending, "Included"),
+            (StepStatus::Pending, "Verified"),
+        ],
+        SendState::Pending => [
+            (StepStatus::Done, "Sign"),
+            (StepStatus::Active, "Broadcast"),
+            (StepStatus::Pending, "Included"),
+            (StepStatus::Pending, "Verified"),
+        ],
+        SendState::Included => [
+            (StepStatus::Done, "Sign"),
+            (StepStatus::Done, "Broadcast"),
+            (StepStatus::Active, "Included"),
+            (StepStatus::Pending, "Verified"),
+        ],
+        SendState::Succeeded => [
+            (StepStatus::Done, "Sign"),
+            (StepStatus::Done, "Broadcast"),
+            (StepStatus::Done, "Included"),
+            (StepStatus::Done, "Verified"),
+        ],
+        SendState::Failed => [
+            (StepStatus::Done, "Sign"),
+            (StepStatus::Done, "Broadcast"),
+            (StepStatus::Done, "Included"),
+            (StepStatus::Failed, "Reverted"),
+        ],
+        SendState::Rejected(_) => [
+            (StepStatus::Done, "Sign"),
+            (StepStatus::Failed, "Rejected"),
+            (StepStatus::Pending, "Included"),
+            (StepStatus::Pending, "Verified"),
+        ],
+        SendState::Dropped => [
+            (StepStatus::Done, "Sign"),
+            (StepStatus::Done, "Broadcast"),
+            (StepStatus::Warned, "Dropped"),
+            (StepStatus::Pending, "Verified"),
+        ],
+    };
+    let mut spans = Vec::with_capacity(steps.len() * 2 - 1);
+    for (at, (status, label)) in steps.into_iter().enumerate() {
+        if at > 0 {
+            spans.push(Span::styled(" ── ", theme.muted()));
+        }
+        spans.push(Span::styled(
+            format!("{} {label}", status.glyph()),
+            status.style(theme),
+        ));
+    }
+    Line::from(spans)
+}
+
 /// The transfer under way: a scene with the cat once its receipt is verified, else a page.
 fn sending(app: &App, now: Instant, theme: Theme) -> Body {
     let Some(sending) = &app.sending else {
@@ -1746,11 +2201,15 @@ fn sending(app: &App, now: Instant, theme: Theme) -> Body {
         | SendState::Rejected(_)
         | SendState::Dropped => None,
     };
-    let mut lines = vec![Line::raw(format!(
+    let mut lines = vec![stepper_line(&sending.state, theme)];
+    if ascii.is_none() {
+        lines.push(Line::default());
+    }
+    lines.push(Line::raw(format!(
         "sending {} to {}",
         show(sending.draft.amount, sending.draft.asset),
         sending.draft.to.to_checksum(None)
-    ))];
+    )));
     if let Some(hash) = sending.hash {
         lines.push(Line::from(vec![
             Span::styled("hash ", theme.label()),
@@ -2043,114 +2502,199 @@ fn detail(app: &App, first: usize, theme: Theme) -> Body {
 }
 
 /// The keys the footer names on Watching when some address is hidden.
-const WATCH_SCROLL_KEYS: &[&str] = &["up/down scroll", "l logs", "q quit"];
+const WATCH_SCROLL_KEYS: &[KeyHint] = &[
+    KeyHint::new("up/down", "scroll"),
+    KeyHint::new("l", "logs"),
+    KeyHint::new("q", "quit"),
+];
 
 /// The keys the footer names over the history table.
-const HISTORY_LIST_KEYS: &[&str] = &[
-    "up/down choose",
-    "Enter details",
-    "h/Esc close",
-    "l logs",
-    "q quit",
+const HISTORY_LIST_KEYS: &[KeyHint] = &[
+    KeyHint::new("up/down", "choose"),
+    KeyHint::new("Enter", "details"),
+    KeyHint::new("h/Esc", "close"),
+    KeyHint::new("l", "logs"),
+    KeyHint::new("q", "quit"),
 ];
 
 /// The keys the footer names over an entry's details.
-const HISTORY_DETAIL_KEYS: &[&str] = &["Esc back", "h close", "l logs", "q quit"];
+const HISTORY_DETAIL_KEYS: &[KeyHint] = &[
+    KeyHint::new("Esc", "back"),
+    KeyHint::new("h", "close"),
+    KeyHint::new("l", "logs"),
+    KeyHint::new("q", "quit"),
+];
 
 /// `keys` with `h history` before `l logs` when `history`.
-fn with_history(keys: &[&'static str], history: bool) -> Vec<&'static str> {
+fn with_history(keys: &[KeyHint], history: bool) -> Vec<KeyHint> {
     let mut all = Vec::with_capacity(keys.len() + 1);
-    for &key in keys {
-        if history && key == "l logs" {
-            all.push("h history");
+    for &hint in keys {
+        if history && hint.key == "l" && hint.label == "logs" {
+            all.push(KeyHint::new("h", "history"));
         }
-        all.push(key);
+        all.push(hint);
     }
     all
 }
 
 /// The keys the footer names on `app`'s screen.
-fn keys(app: &App) -> &'static [&'static str] {
+fn keys(app: &App) -> &'static [KeyHint] {
     match app.history_mode() {
         HistoryMode::Closed => {}
         HistoryMode::List => return HISTORY_LIST_KEYS,
         HistoryMode::Detail { .. } => return HISTORY_DETAIL_KEYS,
     }
     match app.screen {
-        Screen::Menu => &["up/down choose", "Enter select", "Esc quit"],
-        Screen::Backup => &[
-            "Enter I wrote them down",
-            "Esc back to the menu, discarding them",
-        ],
-        Screen::Confirm => &[
-            "Enter check",
-            "ctrl+u clear",
-            "Esc back to the menu, discarding the phrase",
-        ],
+        Screen::Menu => {
+            const {
+                &[
+                    KeyHint::new("up/down", "choose"),
+                    KeyHint::new("Enter", "select"),
+                    KeyHint::new("Esc", "quit"),
+                ]
+            }
+        }
+        Screen::Backup => {
+            const {
+                &[
+                    KeyHint::new("Enter", "I wrote them down"),
+                    KeyHint::new("Esc", "back to the menu, discarding them"),
+                ]
+            }
+        }
+        Screen::Confirm => {
+            const {
+                &[
+                    KeyHint::new("Enter", "check"),
+                    KeyHint::new("ctrl+u", "clear"),
+                    KeyHint::new("Esc", "discard & back"),
+                ]
+            }
+        }
         Screen::Import | Screen::Existing => {
-            &["Enter continue", "ctrl+u clear", "Esc back to the menu"]
+            const {
+                &[
+                    KeyHint::new("Enter", "continue"),
+                    KeyHint::new("ctrl+u", "clear"),
+                    KeyHint::new("Esc", "back to the menu"),
+                ]
+            }
         }
-        Screen::Password => &[
-            "up/down field",
-            "Enter continue",
-            "ctrl+u clear",
-            "Esc back to the menu",
-        ],
-        Screen::WatchAddress => &["Enter watch", "ctrl+u clear", "Esc back"],
+        Screen::Password => {
+            const {
+                &[
+                    KeyHint::new("up/down", "field"),
+                    KeyHint::new("Enter", "continue"),
+                    KeyHint::new("ctrl+u", "clear"),
+                    KeyHint::new("Esc", "back to the menu"),
+                ]
+            }
+        }
+        Screen::WatchAddress => {
+            const {
+                &[
+                    KeyHint::new("Enter", "watch"),
+                    KeyHint::new("ctrl+u", "clear"),
+                    KeyHint::new("Esc", "back"),
+                ]
+            }
+        }
         Screen::Unlock if app.unlock_origin == UnlockOrigin::Direct => {
-            &["Enter unlock", "ctrl+u clear", "Tab watch only", "Esc quit"]
+            const {
+                &[
+                    KeyHint::new("Enter", "unlock"),
+                    KeyHint::new("ctrl+u", "clear"),
+                    KeyHint::new("Tab", "watch only"),
+                    KeyHint::new("Esc", "quit"),
+                ]
+            }
         }
-        Screen::Unlock => &["Enter unlock", "ctrl+u clear", "Tab watch only", "Esc back"],
+        Screen::Unlock => {
+            const {
+                &[
+                    KeyHint::new("Enter", "unlock"),
+                    KeyHint::new("ctrl+u", "clear"),
+                    KeyHint::new("Tab", "watch only"),
+                    KeyHint::new("Esc", "back"),
+                ]
+            }
+        }
         Screen::Waiting | Screen::Excited | Screen::Paused | Screen::Watching => {
-            &["l logs", "q quit"]
+            const { &[KeyHint::new("l", "logs"), KeyHint::new("q", "quit")] }
         }
-        Screen::Ready if app.typing_recipient() => &[
-            "up/down field",
-            "Enter or left/right token",
-            "type amount (or max) and to",
-            "ctrl+u clear",
-            "Enter review",
-            "Ctrl-C quit",
-        ],
-        Screen::Ready if app.form.field == Field::Amount => &[
-            "up/down field",
-            "Enter or left/right token",
-            "type amount (or max) and to",
-            "ctrl+u clear",
-            "Enter review",
-            "l logs",
-            "q quit",
-        ],
-        Screen::Ready => &[
-            "up/down field",
-            "Enter or left/right token",
-            "type amount (or max) and to",
-            "Enter review",
-            "l logs",
-            "q quit",
-        ],
-        Screen::Review => &["y send", "n back", "l logs", "q quit"],
-        Screen::Sending => &["Enter back to the form", "l logs", "q quit"],
+        Screen::Ready if app.typing_recipient() => {
+            const {
+                &[
+                    KeyHint::new("↑↓", "field"),
+                    KeyHint::new("ctrl+u", "clear"),
+                    KeyHint::new("Enter", "review"),
+                    KeyHint::new("Ctrl-C", "quit"),
+                ]
+            }
+        }
+        Screen::Ready if app.form.field == Field::Amount => {
+            const {
+                &[
+                    KeyHint::new("↑↓", "field"),
+                    KeyHint::new("ctrl+u", "clear"),
+                    KeyHint::new("Enter", "review"),
+                    KeyHint::new("l", "logs"),
+                    KeyHint::new("q", "quit"),
+                ]
+            }
+        }
+        Screen::Ready => {
+            const {
+                &[
+                    KeyHint::new("↑↓", "field"),
+                    KeyHint::new("←→/Enter", "token"),
+                    KeyHint::new("l", "logs"),
+                    KeyHint::new("q", "quit"),
+                ]
+            }
+        }
+        Screen::Review => {
+            const {
+                &[
+                    KeyHint::new("y", "send"),
+                    KeyHint::new("n", "back"),
+                    KeyHint::new("l", "logs"),
+                    KeyHint::new("q", "quit"),
+                ]
+            }
+        }
+        Screen::Sending => {
+            const {
+                &[
+                    KeyHint::new("Enter", "back"),
+                    KeyHint::new("l", "logs"),
+                    KeyHint::new("q", "quit"),
+                ]
+            }
+        }
     }
 }
 
-/// `keys` joined by ` · `, dim, as many to a row as fit in `width` columns, none split
-/// across rows.
-fn footer_lines(keys: &[&'static str], width: u16, theme: Theme) -> Vec<Line<'static>> {
+/// `keys` rendered as keycap + dim label pairs separated by dim ` · `, as many to a row as fit
+/// in `width` columns, none split across rows.
+fn footer_lines(keys: &[KeyHint], width: u16, theme: Theme) -> Vec<Line<'static>> {
     let dim = theme.muted();
-    let separator = Span::raw(" · ");
+    let cap = theme.keycap();
+    let separator = Span::styled(" · ", dim);
     let mut lines = Vec::new();
-    let mut line = Line::default().style(dim);
-    for &key in keys {
-        let key = Span::raw(key);
+    let mut line = Line::default();
+    for &hint in keys {
+        let hint_width = hint.width();
         if !line.spans.is_empty() {
-            if line.width() + separator.width() + key.width() <= usize::from(width) {
+            if line.width() + separator.width() + hint_width <= usize::from(width) {
                 line.push_span(separator.clone());
             } else {
-                lines.push(std::mem::replace(&mut line, Line::default().style(dim)));
+                lines.push(std::mem::take(&mut line));
             }
         }
-        line.push_span(key);
+        line.push_span(Span::styled(hint.key, cap));
+        line.push_span(Span::styled(" ", dim));
+        line.push_span(Span::styled(hint.label, dim));
     }
     lines.push(line);
     lines
@@ -2208,7 +2752,7 @@ mod tests {
     use super::*;
     use crate::style::ColorProfile;
     use crate::tui::app::{
-        Balances, EXCITED_FOR, EnsName, HistoryLines, HistoryPane, Picker, Review, Sending,
+        Balances, EXCITED_FOR, EnsName, HistoryLines, HistoryPane, Notice, Picker, Review, Sending,
     };
     use crate::tui::theme;
     use crate::tui::transfer::Draft;
@@ -2387,8 +2931,13 @@ mod tests {
         ] {
             assert_eq!(buffer[at].symbol(), corner, "{at:?}");
         }
-        let header = header_line(&app, Theme::new(app.color_profile)).to_string();
+        let header = format!(" {} ", header_line(&app, Theme::new(app.color_profile)));
         assert!(row_from(&buffer, 3, 2).starts_with(&header), "{header}");
+        assert!(
+            row_from(&buffer, 3, 2).contains(" ○ waiting · 12p ╮"),
+            "{}",
+            row_from(&buffer, 3, 2)
+        );
         for y in 0..40 {
             for x in 0..120 {
                 if !card.contains((x, y).into()) {
@@ -2541,16 +3090,17 @@ mod tests {
         let rows = inside_rows(&app, 120, 40);
         assert_eq!(
             rows[rows.len() - 2..],
-            [
-                "up/down field · Enter or left/right token · type amount (or max) and to · ctrl+u clear · Enter review",
-                "Ctrl-C quit",
-            ]
+            ["", "↑↓ field · ctrl+u clear · Enter review · Ctrl-C quit"]
         );
     }
 
     #[test]
     fn text_fields_and_screens_name_ctrl_u_in_the_footer() {
-        let clears = |app: &App| keys(app).contains(&"ctrl+u clear");
+        let clears = |app: &App| {
+            keys(app)
+                .iter()
+                .any(|hint| hint.key == "ctrl+u" && hint.label == "clear")
+        };
         let mut app = ready();
         for (field, expected) in [
             (Field::Token, false),
@@ -2871,27 +3421,17 @@ mod tests {
         let app = ready();
         let last = |rows: Vec<String>, count: usize| rows[rows.len() - count..].to_vec();
         assert_eq!(
-            last(inside_rows(&app, 80, 24), 3),
+            last(inside_rows(&app, 80, 24), 2),
             [
                 "",
-                "up/down field · Enter or left/right token · type amount (or max) and to",
-                "ctrl+u clear · Enter review · l logs · q quit",
+                "↑↓ field · ctrl+u clear · Enter review · l logs · q quit",
             ]
         );
         assert_eq!(
-            last(inside_rows(&app, 104, 24), 3),
+            last(inside_rows(&app, 120, 40), 2),
             [
                 "",
-                "up/down field · Enter or left/right token · type amount (or max) and to · ctrl+u clear",
-                "Enter review · l logs · q quit",
-            ]
-        );
-        assert_eq!(
-            last(inside_rows(&app, 120, 40), 3),
-            [
-                "",
-                "up/down field · Enter or left/right token · type amount (or max) and to · ctrl+u clear · Enter review · l logs",
-                "q quit",
+                "↑↓ field · ctrl+u clear · Enter review · l logs · q quit",
             ]
         );
         let borderless = sized(&app, &[], 43, 30)
@@ -2899,12 +3439,11 @@ mod tests {
             .map(|row| row.trim_end().to_owned())
             .collect();
         assert_eq!(
-            last(borderless, 4),
+            last(borderless, 3),
             [
                 "",
-                "up/down field · Enter or left/right token",
-                "type amount (or max) and to · ctrl+u clear",
-                "Enter review · l logs · q quit",
+                "↑↓ field · ctrl+u clear · Enter review",
+                "l logs · q quit",
             ]
         );
     }
@@ -2964,7 +3503,7 @@ mod tests {
     #[test]
     fn the_token_list_stays_above_the_notice_and_footer() {
         let mut app = on_the_token_row();
-        app.notice = Some("a notice".to_owned());
+        app.notice = Some(Notice::persistent(NoticeKind::Warn, "a notice"));
         let closed = drawn(&app, &[], 120, 10);
         app.form.picker = Some(Picker {
             filter: TextInput::new(),
@@ -2974,10 +3513,9 @@ mod tests {
         let shown = sized(&app, &[], 120, 10);
         assert!(shown.contains("╭choose a token"), "{shown}");
         assert!(shown.contains("│▸ WETH"), "{shown}");
-        for y in [8, 9] {
-            for x in 0..120 {
-                assert_eq!(open[(x, y)], closed[(x, y)], "({x}, {y})\n{shown}");
-            }
+        assert_eq!(row_from(&open, 0, 8).trim_end(), "a notice", "{shown}");
+        for x in 0..120 {
+            assert_eq!(open[(x, 9)], closed[(x, 9)], "({x}, 9)\n{shown}");
         }
     }
 
@@ -3265,7 +3803,7 @@ mod tests {
             pending_heads: 0,
         });
         let warning = "a transfer is still pending; chibi's outbox rebroadcasts it on the next run. press q again to quit";
-        app.notice = Some(warning.to_owned());
+        app.notice = Some(Notice::persistent(NoticeKind::Warn, warning));
         app.logs = true;
         let logs: Vec<String> = (0..30).map(|i| format!("log line {i}")).collect();
         let shown = squeezed(&inside(&app, &logs, 100, 18));
@@ -3276,7 +3814,7 @@ mod tests {
     fn a_long_notice_shows_whole_on_ready_with_the_log_pane() {
         let mut app = ready();
         let notice = "saved your wallet 0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025 to /home/someone/.config/chibi/keystores/0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025.json, but could not record it in /home/someone/.config/chibi/config.toml: the file is read-only. start with --keystore /home/someone/.config/chibi/keystores/0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025.json next time.";
-        app.notice = Some(notice.to_owned());
+        app.notice = Some(Notice::persistent(NoticeKind::Warn, notice));
         app.logs = true;
         let logs: Vec<String> = (0..30).map(|i| format!("log line {i}")).collect();
         let shown = squeezed(&inside(&app, &logs, 80, 24));
@@ -3287,7 +3825,7 @@ mod tests {
     fn a_notice_with_runs_of_spaces_and_wide_characters_shows_whole() {
         let mut app = ready();
         let notice = "could not write  /tmp/日本日本日本日本日本/a.json:  denied";
-        app.notice = Some(notice.to_owned());
+        app.notice = Some(Notice::persistent(NoticeKind::Warn, notice));
         let shown = squeezed(&sized(&app, &[], 20, 30));
         assert!(shown.contains(&squeezed(notice)), "{shown}");
     }
@@ -3296,7 +3834,7 @@ mod tests {
     fn a_notice_fits_exactly_between_the_header_and_the_footer() {
         let mut app = ready();
         let notice = "press q again to quit; a transfer is pending";
-        app.notice = Some(notice.to_owned());
+        app.notice = Some(Notice::persistent(NoticeKind::Warn, notice));
         let tall = sized(&app, &[], 30, 30);
         let tall: Vec<&str> = tall.lines().collect();
         app.logs = true;
@@ -3305,7 +3843,7 @@ mod tests {
         let rows: Vec<&str> = shown.lines().collect();
         assert_eq!(rows[0], tall[0], "{shown}");
         assert_eq!(squeezed(&rows[1..3].concat()), squeezed(notice), "{shown}");
-        assert_eq!(rows[3], tall[25], "{shown}");
+        assert_eq!(rows[3], tall[28], "{shown}");
     }
 
     /// Watching WEIHAN, named and holding 3 ETH and 1.5 TKN, and SENDER holding 0.25 ETH.
@@ -4161,18 +4699,17 @@ mod tests {
         let expected = |shown: usize| {
             let mut rows = vec!["  recent activity"];
             rows.extend(&AT_72[..=shown]);
-            rows.push("up/down field · Enter or left/right token · type amount (or max) and to");
-            rows.push("ctrl+u clear · Enter review · h history · l logs · q quit");
+            rows.push("↑↓ field · ctrl+u clear · Enter review · h history · l logs · q quit");
             Some(to_strings(&rows))
         };
-        let rows = inside_rows(&app, 80, 21);
-        assert_eq!(recent_rows(&rows), expected(5), "{rows:#?}");
         let rows = inside_rows(&app, 80, 20);
+        assert_eq!(recent_rows(&rows), expected(5), "{rows:#?}");
+        let rows = inside_rows(&app, 80, 19);
         assert_eq!(recent_rows(&rows), expected(4), "{rows:#?}");
-        let rows = inside_rows(&app, 80, 17);
+        let rows = inside_rows(&app, 80, 16);
         assert_eq!(recent_rows(&rows), expected(1), "{rows:#?}");
 
-        let rows = inside_rows(&app, 80, 16);
+        let rows = inside_rows(&app, 80, 15);
         assert_eq!(recent_rows(&rows), None, "{rows:#?}");
         assert!(rows.iter().any(|row| row.contains("  fee")), "{rows:#?}");
     }
@@ -4285,7 +4822,7 @@ mod tests {
         let mut unlock = App::new(Network::Sepolia, 11_155_111, REGISTRY, true);
         unlock.color_profile = ColorProfile::Plain;
         unlock.unlock_error = Some("wrong password, try again".to_owned());
-        unlock.notice = Some("a notice".to_owned());
+        unlock.notice = Some(Notice::persistent(NoticeKind::Warn, "a notice"));
         assert_zero_color("unlock", &unlock, &logs);
 
         for screen in [
@@ -4302,7 +4839,7 @@ mod tests {
             app.screen = screen;
             app.setup.phrase = Some(zeroize::Zeroizing::new(ANVIL_PHRASE.to_owned()));
             app.setup.error = Some("an error".to_owned());
-            app.notice = Some("a notice".to_owned());
+            app.notice = Some(Notice::persistent(NoticeKind::Info, "a notice"));
             assert_zero_color(&format!("{screen:?}"), &app, &logs);
         }
 
@@ -4321,11 +4858,30 @@ mod tests {
         form.color_profile = ColorProfile::Plain;
         form.width = 120;
         form.logs = true;
-        form.notice = Some("a notice".to_owned());
+        form.telemetry.rpc_url = Some("http://127.0.0.1:8545".to_owned());
+        form.pinned(8, 14, false);
+        form.sending = Some(Sending {
+            draft: Draft {
+                asset: Asset::Eth,
+                to: SENDER,
+                amount: U256::from(1_000_000_000u64),
+            },
+            hash: Some(alloy_primitives::TxHash::ZERO),
+            state: SendState::Pending,
+            pending_heads: 0,
+        });
+        form.notice = Some(Notice::persistent(NoticeKind::Success, "a notice"));
         form.form.amount_error = Some("bad amount".to_owned());
         form.form.to_error = Some("bad to".to_owned());
         form.form.fee_error = Some("bad fee".to_owned());
-        assert_zero_color("ready", &form, &logs);
+        assert_zero_color("ready-proving-pending", &form, &logs);
+        form.pinned(14, 14, true);
+        form.notice = Some(Notice::toast(
+            NoticeKind::Error,
+            "transfer reverted",
+            Instant::now(),
+        ));
+        assert_zero_color("ready-synced-toast", &form, &logs);
 
         form.form.to_error = None;
         form.form.asset = Asset::Token(TKN);
@@ -4347,7 +4903,8 @@ mod tests {
         let mut watch = read(watching(), WEIHAN, five_entries());
         watch.color_profile = ColorProfile::Plain;
         watch.width = 120;
-        watch.notice = Some("watch notice".to_owned());
+        watch.telemetry.rpc_url = Some("http://127.0.0.1:8545".to_owned());
+        watch.notice = Some(Notice::persistent(NoticeKind::Warn, "watch notice"));
         assert_zero_color("watching", &watch, &logs);
 
         let mut paused = ready();
@@ -4740,6 +5297,190 @@ mod tests {
         assert!(
             next.iter().any(|row| row.contains("⠙ unlocking...")),
             "{next:#?}"
+        );
+    }
+
+    #[test]
+    fn card_header_budgets_width_at_80x24_and_shows_grouped_head_peers_and_proving() {
+        let mut app = ready();
+        app.color_profile = ColorProfile::TrueColor;
+        app.balances(Balances {
+            name: Some("weihan.eth".to_owned()),
+            ..app.balances.clone()
+        });
+        let now = Instant::now();
+        app.health_at(11_941_326, 12, 2, now);
+        app.pinned(14, 14, true);
+
+        let buffer = drawn(&app, &[], 80, 24);
+        let top = row_from(&buffer, 2, 1);
+        let card_top: String = top.chars().take(76).collect();
+        assert!(card_top.starts_with('╭'), "{card_top}");
+        assert!(card_top.ends_with('╮'), "{card_top}");
+        assert!(card_top.contains("chibi · sepolia"), "{card_top}");
+        assert!(card_top.contains("● #11,941,326 · 2/12 snap"), "{card_top}");
+        // Must leave border dashes between left and right titles so they never collide.
+        assert!(card_top.contains("──"), "{card_top}");
+
+        // Proving state shows amber ◐ and held/total counts.
+        app.pinned(8, 14, false);
+        let buffer = drawn(&app, &[], 80, 24);
+        let card_top: String = row_from(&buffer, 2, 1).chars().take(76).collect();
+        assert!(
+            card_top.contains("◐ #11,941,326 · proving 8/14"),
+            "{card_top}"
+        );
+        let dot_x = (2..78)
+            .find(|&x| buffer[(x, 1)].symbol() == "◐")
+            .expect("proving dot");
+        assert_eq!(buffer[(dot_x, 1)].fg, theme::GOLD_WARN);
+
+        // Paused state shows amber ○ paused · 0/12 snap.
+        app.health_at(11_941_326, 12, 0, now);
+        let buffer = drawn(&app, &[], 80, 24);
+        let card_top: String = row_from(&buffer, 2, 1).chars().take(76).collect();
+        assert!(card_top.contains("○ paused · 0/12 snap"), "{card_top}");
+    }
+
+    #[test]
+    fn card_bottom_border_shows_rpc_url_and_pending_tx_pill_without_stealing_body_rows() {
+        let mut app = ready();
+        app.color_profile = ColorProfile::TrueColor;
+        let baseline_rows = inside_rows(&app, 80, 24).len();
+        app.telemetry.rpc_url = Some("http://127.0.0.1:8545".to_owned());
+        app.sending = Some(Sending {
+            draft: Draft {
+                asset: Asset::Eth,
+                to: SENDER,
+                amount: U256::from(1_000_000_000u64),
+            },
+            hash: Some(alloy_primitives::TxHash::ZERO),
+            state: SendState::Pending,
+            pending_heads: 0,
+        });
+
+        let buffer = drawn(&app, &[], 80, 24);
+        let bottom: String = row_from(&buffer, 2, 22).chars().take(76).collect();
+        assert!(bottom.starts_with('╰'), "{bottom}");
+        assert!(bottom.ends_with('╯'), "{bottom}");
+        assert!(bottom.contains("rpc http://127.0.0.1:8545"), "{bottom}");
+        assert!(bottom.contains("◌ tx pending · t view"), "{bottom}");
+        assert_eq!(inside_rows(&app, 80, 24).len(), baseline_rows);
+
+        // On Screen::Sending itself, the pending pill is hidden.
+        app.screen = Screen::Sending;
+        let buffer = drawn(&app, &[], 80, 24);
+        let bottom: String = row_from(&buffer, 2, 22).chars().take(76).collect();
+        assert!(bottom.contains("rpc http://127.0.0.1:8545"), "{bottom}");
+        assert!(!bottom.contains("tx pending"), "{bottom}");
+    }
+
+    #[test]
+    fn ready_footer_fits_on_one_row_at_80x24_and_120x40_across_all_fields() {
+        for history_on in [false, true] {
+            for field in [Field::Token, Field::Amount, Field::To] {
+                let mut app = ready();
+                if history_on {
+                    app.history = Some(HistoryPane::default());
+                }
+                app.form.field = field;
+                for (width, height) in [(80, 24), (120, 40)] {
+                    let rows = inside_rows(&app, width, height);
+                    let len = rows.len();
+                    assert!(
+                        rows[len - 2].is_empty(),
+                        "footer wrapped onto 2 rows at {width}x{height} field={field:?} history={history_on}:\n{rows:#?}"
+                    );
+                    assert!(
+                        !rows[len - 1].is_empty(),
+                        "missing footer at {width}x{height}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sending_renders_four_step_lifecycle_stepper_across_states_and_keeps_explorer_url_unsplit() {
+        let states = [
+            (
+                SendState::Signing,
+                "● Sign ── ○ Broadcast ── ○ Included ── ○ Verified",
+            ),
+            (
+                SendState::Pending,
+                "✓ Sign ── ● Broadcast ── ○ Included ── ○ Verified",
+            ),
+            (
+                SendState::Included,
+                "✓ Sign ── ✓ Broadcast ── ● Included ── ○ Verified",
+            ),
+            (
+                SendState::Succeeded,
+                "✓ Sign ── ✓ Broadcast ── ✓ Included ── ✓ Verified",
+            ),
+            (
+                SendState::Failed,
+                "✓ Sign ── ✓ Broadcast ── ✓ Included ── ✕ Reverted",
+            ),
+            (
+                SendState::Dropped,
+                "✓ Sign ── ✓ Broadcast ── ✕ Dropped ── ○ Verified",
+            ),
+        ];
+        for (state, expected) in states {
+            let is_verified = matches!(state, SendState::Succeeded | SendState::Failed);
+            let shown = sent(state);
+            assert!(
+                shown.lines().any(|row| row.contains(expected)),
+                "missing stepper {expected}\n{shown}"
+            );
+            if is_verified {
+                assert!(
+                    shown.lines().any(|row| row.contains(EXPLORER_TX)),
+                    "explorer URL split or missing\n{shown}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_notice_shows_dim_esc_dismiss_hint_when_space_fits() {
+        let mut app = ready();
+        app.color_profile = ColorProfile::TrueColor;
+        app.notice = Some(crate::tui::app::Notice::persistent(
+            crate::tui::app::NoticeKind::Warn,
+            "config is read-only",
+        ));
+        let buffer = drawn(&app, &[], 80, 24);
+        let rows = inside_rows(&app, 80, 24);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("config is read-only · Esc dismiss")),
+            "{rows:#?}"
+        );
+        let y = (0..24)
+            .find(|&y| row_from(&buffer, 0, y).contains("· Esc dismiss"))
+            .unwrap();
+        let x = (0..80)
+            .find(|&x| row_from(&buffer, x, y).starts_with("· Esc dismiss"))
+            .unwrap();
+        assert!(buffer[(x, y)].modifier.contains(Modifier::DIM));
+
+        // Transient toast does not show the Esc dismiss hint.
+        app.notice = Some(crate::tui::app::Notice::toast(
+            crate::tui::app::NoticeKind::Success,
+            "transfer confirmed",
+            Instant::now(),
+        ));
+        let rows = inside_rows(&app, 80, 24);
+        assert!(
+            rows.iter().any(|row| row.contains("transfer confirmed")),
+            "{rows:#?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("Esc dismiss")),
+            "{rows:#?}"
         );
     }
 }

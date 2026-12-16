@@ -42,6 +42,9 @@ pub const QUOTE_DEBOUNCE: Duration = Duration::from_millis(250);
 /// How long typing edits in `To` wait before asking the node to resolve an ENS name.
 pub const RESOLVE_DEBOUNCE: Duration = Duration::from_millis(300);
 
+/// How long transient status toasts stay visible before expiring automatically.
+pub const TOAST_DURATION: Duration = Duration::from_secs(3);
+
 /// The fewest terminal columns that show the idle cat beside the form.
 pub const SIDE_CAT_COLUMNS: u16 = 70;
 
@@ -151,6 +154,76 @@ pub struct WaitCounts {
     pub state_peers: usize,
     /// Time waited so far.
     pub elapsed: Duration,
+}
+
+/// Live verified node telemetry surfaced in the card borders.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeTelemetry {
+    /// The latest verified head number seen.
+    pub head: u64,
+    /// Connected devp2p sessions.
+    pub peers: usize,
+    /// Connected state peers (snap/2, or settled snap/1).
+    pub state_peers: usize,
+    /// Pinned keys currently held at the anchor.
+    pub pinned_held: usize,
+    /// Total pinned keys tracked at the anchor.
+    pub pinned_total: usize,
+    /// Whether initial seeding has completed since the node started.
+    pub seeded: bool,
+    /// Local JSON-RPC URL once the node serves.
+    pub rpc_url: Option<String>,
+}
+
+impl NodeTelemetry {
+    /// Whether some pinned key is still unproven, so held tokens may be missing from balances.
+    pub const fn tokens_unproven(&self) -> bool {
+        !self.seeded || self.pinned_held < self.pinned_total
+    }
+}
+
+/// Visual severity of a [`Notice`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// Informational status such as shutting down.
+    Info,
+    /// Positive outcome such as keystore saved or transfer verified.
+    Success,
+    /// Non-fatal warning such as read-only config, quit warning, or dropped transfer.
+    Warn,
+    /// Failure outcome such as a reverted or rejected transfer.
+    Error,
+}
+
+/// A message shown above the footer, either persistent until dismissed or auto-expiring.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    /// Semantic severity determining how the notice is styled.
+    pub kind: NoticeKind,
+    /// The message text.
+    pub text: String,
+    /// When a transient toast expires, or `None` for a persistent notice dismissed with `Esc`.
+    pub expires_at: Option<Instant>,
+}
+
+impl Notice {
+    /// A persistent notice that stays until replaced or dismissed with `Esc`.
+    pub fn persistent(kind: NoticeKind, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+            expires_at: None,
+        }
+    }
+
+    /// A transient toast that clears automatically after [`TOAST_DURATION`].
+    pub fn toast(kind: NoticeKind, text: impl Into<String>, now: Instant) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+            expires_at: Some(now + TOAST_DURATION),
+        }
+    }
 }
 
 /// The sender's balances at the latest display snapshot.
@@ -732,13 +805,8 @@ pub struct App {
     pub watch_first: usize,
     /// The sender's balances.
     pub balances: Balances,
-    /// Whether some pinned key is not held yet, so held tokens may be missing from the
-    /// balances. True until a health read says every pinned key is held.
-    pub tokens_unproven: bool,
-    /// The latest head number seen.
-    pub head: u64,
-    /// State peers connected at the latest health tick or start-up report.
-    pub state_peers: usize,
+    /// Live verified head, peer, pinning, and JSON-RPC telemetry.
+    pub telemetry: NodeTelemetry,
     /// The transfer form.
     pub form: Form,
     /// The debounced, generation-tagged fee quote state machine.
@@ -749,8 +817,8 @@ pub struct App {
     pub review: Option<Review>,
     /// The latest transfer sent.
     pub sending: Option<Sending>,
-    /// A one-line message under the screen.
-    pub notice: Option<String>,
+    /// A typed notice or expiring toast shown above the footer.
+    pub notice: Option<Notice>,
     /// The wallet being set up.
     pub setup: Setup,
     /// Active terminal colour capability; 24-bit pixel cats draw only under TrueColor.
@@ -797,9 +865,7 @@ impl App {
             watched: Vec::new(),
             watch_first: 0,
             balances: Balances::default(),
-            tokens_unproven: true,
-            head: 0,
-            state_peers: 0,
+            telemetry: NodeTelemetry::default(),
             form: Form::default(),
             quote: QuoteState::Idle,
             resolve: ResolveState::Idle,
@@ -828,20 +894,47 @@ impl App {
         self.frame += 1;
     }
 
-    /// Advances the animation, and leaves Excited once it has been up for [`EXCITED_FOR`]
-    /// and the node is serving.
+    /// Advances the animation and runs due timers.
     pub fn tick(&mut self, now: Instant) {
         self.tick_frame();
-        self.leave_excited(now);
+        self.poll_timers(now);
     }
 
-    /// Runs time-based transitions due at `now` (currently leaving Excited once [`EXCITED_FOR`]
-    /// has elapsed).
+    /// Runs time-based transitions due at `now` (leaving Excited once [`EXCITED_FOR`] has
+    /// elapsed and clearing expired [`Notice`] toasts).
     pub fn poll_timers(&mut self, now: Instant) {
         self.leave_excited(now);
+        self.expire_notice(now);
     }
 
-    /// The earliest instant at which a pending debounce window or Excited timer expires.
+    /// Clears a transient [`Notice`] once its expiry instant has arrived.
+    fn expire_notice(&mut self, now: Instant) {
+        if self
+            .notice
+            .as_ref()
+            .and_then(|notice| notice.expires_at)
+            .is_some_and(|due| now >= due)
+        {
+            self.notice = None;
+        }
+    }
+
+    /// Whether some pinned key is not held yet, so held tokens may be missing from balances.
+    pub const fn tokens_unproven(&self) -> bool {
+        self.telemetry.tokens_unproven()
+    }
+
+    /// Whether pressing `Esc` on the current screen dismisses a visible [`Notice`].
+    pub fn can_dismiss_notice(&self) -> bool {
+        matches!(
+            self.screen,
+            Screen::Ready | Screen::Watching | Screen::Paused | Screen::Waiting | Screen::Excited
+        ) && !self.history_shown()
+            && !(self.screen == Screen::Ready && self.form.picker.is_some())
+    }
+
+    /// The earliest instant at which a pending debounce window, Excited timer, or notice toast
+    /// expires.
     pub fn next_deadline(&self) -> Option<Instant> {
         let excited = if self.screen == Screen::Excited && self.serving {
             self.excited_since.map(|since| since + EXCITED_FOR)
@@ -867,7 +960,11 @@ impl App {
         } else {
             None
         };
-        [excited, resolve, quote].into_iter().flatten().min()
+        let notice = self.notice.as_ref().and_then(|notice| notice.expires_at);
+        [excited, resolve, quote, notice]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Records `now` as when the screen up was entered, unless it is the screen last
@@ -959,12 +1056,15 @@ impl App {
         config: &Path,
         reason: &str,
     ) {
-        self.notice = Some(format!(
-            "unlocked {}, but could not record {} in {}: {reason}. start with --keystore {} next time.",
-            address.to_checksum(None),
-            path.display(),
-            config.display(),
-            path.display()
+        self.notice = Some(Notice::persistent(
+            NoticeKind::Warn,
+            format!(
+                "unlocked {}, but could not record {} in {}: {reason}. start with --keystore {} next time.",
+                address.to_checksum(None),
+                path.display(),
+                config.display(),
+                path.display()
+            ),
         ));
     }
 
@@ -1082,9 +1182,12 @@ impl App {
     /// config file at `config`, for `reason`.
     pub fn unrecorded_address(&mut self, address: Address, config: &Path, reason: &str) {
         let address = address.to_checksum(None);
-        self.notice = Some(format!(
-            "watching {address} for this run; could not add it to {}: {reason}. add \"{address}\" to addresses in that file to keep watching it",
-            config.display()
+        self.notice = Some(Notice::persistent(
+            NoticeKind::Warn,
+            format!(
+                "watching {address} for this run; could not add it to {}: {reason}. add \"{address}\" to addresses in that file to keep watching it",
+                config.display()
+            ),
         ));
     }
 
@@ -1092,10 +1195,13 @@ impl App {
     pub fn saved(&mut self, address: Address, path: &Path) {
         self.setup.discard();
         self.unlocked(Ok(address));
-        self.notice = Some(format!(
-            "saved the keystore for {} to {}",
-            address.to_checksum(None),
-            path.display()
+        self.notice = Some(Notice::persistent(
+            NoticeKind::Success,
+            format!(
+                "saved the keystore for {} to {}",
+                address.to_checksum(None),
+                path.display()
+            ),
         ));
     }
 
@@ -1103,12 +1209,15 @@ impl App {
     /// the config file at `config` could not name it, for `reason`.
     pub fn unrecorded(&mut self, address: Address, path: &Path, config: &Path, reason: &str) {
         self.saved(address, path);
-        self.notice = Some(format!(
-            "saved your wallet {} to {}, but could not record it in {}: {reason}. start with --keystore {} next time.",
-            address.to_checksum(None),
-            path.display(),
-            config.display(),
-            path.display()
+        self.notice = Some(Notice::persistent(
+            NoticeKind::Warn,
+            format!(
+                "saved your wallet {} to {}, but could not record it in {}: {reason}. start with --keystore {} next time.",
+                address.to_checksum(None),
+                path.display(),
+                config.display(),
+                path.display()
+            ),
         ));
     }
 
@@ -1119,10 +1228,13 @@ impl App {
         self.unlock_origin = UnlockOrigin::Kept;
         self.unlock_error = None;
         self.screen = Screen::Unlock;
-        self.notice = Some(format!(
-            "a keystore for {} is already at {} and was not overwritten; enter its password",
-            address.to_checksum(None),
-            path.display()
+        self.notice = Some(Notice::persistent(
+            NoticeKind::Warn,
+            format!(
+                "a keystore for {} is already at {} and was not overwritten; enter its password",
+                address.to_checksum(None),
+                path.display()
+            ),
         ));
     }
 
@@ -1146,7 +1258,8 @@ impl App {
                 state_peers,
                 elapsed,
             } => {
-                self.state_peers = state_peers;
+                self.telemetry.peers = peers;
+                self.telemetry.state_peers = state_peers;
                 self.waiting = WaitCounts {
                     peers,
                     state_peers,
@@ -1154,11 +1267,13 @@ impl App {
                 };
             }
             Startup::FoundStatePeer => {
-                self.state_peers = self.state_peers.max(1);
+                self.telemetry.state_peers = self.telemetry.state_peers.max(1);
+                self.telemetry.peers = self.telemetry.peers.max(self.telemetry.state_peers);
                 self.excite(now);
             }
             Startup::Serving => {
-                self.state_peers = self.state_peers.max(1);
+                self.telemetry.state_peers = self.telemetry.state_peers.max(1);
+                self.telemetry.peers = self.telemetry.peers.max(self.telemetry.state_peers);
                 self.serving = true;
                 self.excite(now);
                 self.leave_excited(now);
@@ -1189,25 +1304,26 @@ impl App {
     /// The node's head and state peer count, read each tick once serving.
     #[cfg(test)]
     pub fn health(&mut self, head: u64, state_peers: usize) {
-        self.health_at(head, state_peers, Instant::now());
+        self.health_at(head, state_peers, state_peers, Instant::now());
     }
 
-    /// [`App::health`] observed at `now`, flushing quote/ENS refreshes on head advance or
-    /// recovery from Paused.
-    pub fn health_at(&mut self, head: u64, state_peers: usize, now: Instant) {
-        let head_advanced = head > self.head;
+    /// [`App::health`] observed at `now`, updating [`App::telemetry`] and flushing quote/ENS
+    /// refreshes on head advance or recovery from Paused.
+    pub fn health_at(&mut self, head: u64, peers: usize, state_peers: usize, now: Instant) {
+        let head_advanced = head > self.telemetry.head;
         if head_advanced {
             if let Some(sending) = self
                 .sending
                 .as_mut()
                 .filter(|s| s.state == SendState::Pending)
             {
-                sending.pending_heads += head - self.head;
+                sending.pending_heads += head - self.telemetry.head;
             }
-            self.head = head;
+            self.telemetry.head = head;
         }
         let previous_screen = self.screen;
-        self.state_peers = state_peers;
+        self.telemetry.peers = peers;
+        self.telemetry.state_peers = state_peers;
         match self.screen {
             Screen::Review if state_peers == 0 => {
                 self.review = None;
@@ -1241,7 +1357,7 @@ impl App {
     /// The form, or the watched balances without a wallet, when a state peer is connected,
     /// else Paused.
     const fn form_screen(&self) -> Screen {
-        if self.state_peers == 0 {
+        if self.telemetry.state_peers == 0 {
             Screen::Paused
         } else if self.sender.is_some() {
             Screen::Ready
@@ -1266,7 +1382,9 @@ impl App {
 
     /// The node holds `held` of its `total` pinned keys, which are complete once `seeded`.
     pub const fn pinned(&mut self, held: usize, total: usize, seeded: bool) {
-        self.tokens_unproven = !seeded || held < total;
+        self.telemetry.pinned_held = held;
+        self.telemetry.pinned_total = total;
+        self.telemetry.seeded = seeded;
     }
 
     /// Whether to refresh the balances at `head` with `pinned_held` pinned keys held,
@@ -1342,7 +1460,7 @@ impl App {
                 head,
                 result,
             } if same == quote => {
-                if head == self.head {
+                if head == self.telemetry.head {
                     QuoteState::Ready {
                         id,
                         quote: same,
@@ -1363,7 +1481,7 @@ impl App {
                 head,
                 previous,
             } if same == quote => {
-                if head == self.head {
+                if head == self.telemetry.head {
                     QuoteState::InFlight {
                         id,
                         quote: same,
@@ -1414,7 +1532,7 @@ impl App {
         if self.ens_resolver.is_none() {
             self.resolve = ResolveState::Failed {
                 name,
-                head: self.head,
+                head: self.telemetry.head,
                 reason: self.ens_unavailable(),
             };
             return;
@@ -1441,7 +1559,7 @@ impl App {
                 name: same,
                 head,
                 reason,
-            } if same == name && head == self.head => ResolveState::Failed {
+            } if same == name && head == self.telemetry.head => ResolveState::Failed {
                 name: same,
                 head,
                 reason,
@@ -1496,7 +1614,7 @@ impl App {
             }
             | QuoteState::Ready {
                 quote: same, head, ..
-            } if *same == quote && *head == self.head => return None,
+            } if *same == quote && *head == self.telemetry.head => return None,
             QuoteState::Idle
             | QuoteState::Debouncing { .. }
             | QuoteState::InFlight { .. }
@@ -1527,7 +1645,7 @@ impl App {
         self.quote = QuoteState::InFlight {
             id,
             quote,
-            head: self.head,
+            head: self.telemetry.head,
             previous,
         };
         Some((id, quote))
@@ -1570,7 +1688,7 @@ impl App {
         if self.ens_resolver.is_none() {
             self.resolve = ResolveState::Failed {
                 name,
-                head: self.head,
+                head: self.telemetry.head,
                 reason: self.ens_unavailable(),
             };
             return None;
@@ -1587,7 +1705,7 @@ impl App {
             }
             ResolveState::Failed {
                 name: same, head, ..
-            } if *same == name && *head == self.head => return None,
+            } if *same == name && *head == self.telemetry.head => return None,
             ResolveState::Idle
             | ResolveState::Debouncing { .. }
             | ResolveState::InFlight { .. }
@@ -1598,7 +1716,7 @@ impl App {
         self.resolve = ResolveState::InFlight {
             id,
             name: name.clone(),
-            head: self.head,
+            head: self.telemetry.head,
         };
         Some((id, name))
     }
@@ -1681,10 +1799,17 @@ impl App {
     }
 
     /// The node answered the submission.
+    #[cfg(test)]
     pub fn sent(&mut self, result: Result<TxHash, String>) {
+        self.sent_at(result, Instant::now());
+    }
+
+    /// [`App::sent`] observed at `now`, emitting a background toast if rejected off-screen.
+    pub fn sent_at(&mut self, result: Result<TxHash, String>, now: Instant) {
         let Some(sending) = self.sending.as_mut() else {
             return;
         };
+        let was_in_flight = sending.in_flight();
         match result {
             Ok(hash) => {
                 sending.hash = Some(hash);
@@ -1693,13 +1818,24 @@ impl App {
             Err(reason) => sending.state = SendState::Rejected(reason),
         }
         self.settle_quit_warning();
+        if was_in_flight {
+            self.notify_settled_in_background(now);
+        }
     }
 
     /// The node's view of the sent transfer.
+    #[cfg(test)]
     pub fn tracked(&mut self, tracked: Tracked) {
+        self.tracked_at(tracked, Instant::now());
+    }
+
+    /// [`App::tracked`] observed at `now`, emitting a single expiring toast when a transfer
+    /// settles while the user is on another screen.
+    pub fn tracked_at(&mut self, tracked: Tracked, now: Instant) {
         let Some(sending) = self.sending.as_mut().filter(|s| s.hash.is_some()) else {
             return;
         };
+        let was_in_flight = sending.in_flight();
         sending.state = match tracked {
             Tracked::Pending => SendState::Pending,
             Tracked::Included => SendState::Included,
@@ -1708,6 +1844,45 @@ impl App {
             Tracked::Dropped => SendState::Dropped,
         };
         self.settle_quit_warning();
+        if was_in_flight {
+            self.notify_settled_in_background(now);
+        }
+    }
+
+    /// Emits a 3 s toast when the tracked transfer just settled while off [`Screen::Sending`].
+    fn notify_settled_in_background(&mut self, now: Instant) {
+        if self.screen == Screen::Sending {
+            return;
+        }
+        let Some(sending) = &self.sending else {
+            return;
+        };
+        let (kind, text) = match &sending.state {
+            SendState::Succeeded => (
+                NoticeKind::Success,
+                format!(
+                    "transfer verified: {} · press t to view",
+                    show(sending.draft.amount, sending.draft.asset)
+                ),
+            ),
+            SendState::Failed => (
+                NoticeKind::Error,
+                format!(
+                    "transfer reverted: {} failed · press t to view",
+                    show(sending.draft.amount, sending.draft.asset)
+                ),
+            ),
+            SendState::Dropped => (
+                NoticeKind::Warn,
+                "transfer replaced or dropped · press t to view".to_owned(),
+            ),
+            SendState::Rejected(reason) => (
+                NoticeKind::Error,
+                format!("transfer not sent: {reason} · press t to view"),
+            ),
+            SendState::Signing | SendState::Pending | SendState::Included => return,
+        };
+        self.notice = Some(Notice::toast(kind, text, now));
     }
 
     /// Drops the quit warning once no transfer is in flight.
@@ -1716,7 +1891,11 @@ impl App {
             return;
         }
         self.quit_armed = false;
-        if self.notice.as_deref() == Some(QUIT_WARNING) {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|notice| notice.text == QUIT_WARNING)
+        {
             self.notice = None;
         }
     }
@@ -1849,6 +2028,21 @@ impl App {
                 pane.asked = None;
                 return None;
             }
+        }
+        if !typing
+            && key == Key::Char('t')
+            && self.sending.is_some()
+            && matches!(
+                self.screen,
+                Screen::Ready | Screen::Watching | Screen::Paused
+            )
+        {
+            self.screen = Screen::Sending;
+            return None;
+        }
+        if key == Key::Esc && self.can_dismiss_notice() && self.notice.is_some() {
+            self.notice = None;
+            return None;
         }
         match self.screen {
             Screen::Ready => {
@@ -2301,7 +2495,7 @@ impl App {
         if in_flight && !self.quit_armed {
             self.quit_armed = true;
             self.form.picker = None;
-            self.notice = Some(QUIT_WARNING.to_owned());
+            self.notice = Some(Notice::persistent(NoticeKind::Warn, QUIT_WARNING));
             return None;
         }
         Some(Action::Quit)
@@ -3602,7 +3796,7 @@ mod tests {
         );
         assert_eq!(errors(&app), [None, None, None]);
         assert_eq!(app.resolve_request(t2), None);
-        app.health_at(101, 1, t2);
+        app.health_at(101, 1, 1, t2);
         assert_eq!(app.resolve_request(t2), None);
         let draft = Draft {
             asset: Asset::Eth,
@@ -3660,7 +3854,7 @@ mod tests {
                 [None, Some("nobody.eth is not registered"), None]
             )
         );
-        app.health_at(101, 1, t1);
+        app.health_at(101, 1, 1, t1);
         let (id, nobody) = app.resolve_request(t1).unwrap();
         assert_eq!(nobody, name("nobody.eth"));
 
@@ -4127,7 +4321,7 @@ mod tests {
 
         assert_eq!(press(&mut app, KeyCode::Char('q')), None);
         assert_eq!(
-            app.notice.as_deref(),
+            app.notice.as_ref().map(|n| n.text.as_str()),
             Some(
                 "a transfer is still pending; chibi's outbox rebroadcasts it on the next run. press q again to quit"
             )
@@ -4185,13 +4379,13 @@ mod tests {
     #[test]
     fn tokens_are_unproven_until_seeded_and_every_pinned_key_is_held() {
         let mut app = ready(Network::Sepolia);
-        assert!(app.tokens_unproven);
+        assert!(app.tokens_unproven());
         app.pinned(5, 5, false);
-        assert!(app.tokens_unproven);
+        assert!(app.tokens_unproven());
         app.pinned(3, 5, true);
-        assert!(app.tokens_unproven);
+        assert!(app.tokens_unproven());
         app.pinned(5, 5, true);
-        assert!(!app.tokens_unproven);
+        assert!(!app.tokens_unproven());
     }
 
     #[test]
@@ -4223,7 +4417,10 @@ mod tests {
         assert_eq!(press(&mut app, KeyCode::Char('q')), None);
         press(&mut app, KeyCode::Char('l'));
         app.tracked(Tracked::Receipt { success: true });
-        assert_eq!((app.notice.as_deref(), app.quit_armed), (None, false));
+        assert_eq!(
+            (app.notice.as_ref().map(|n| n.text.as_str()), app.quit_armed),
+            (None, false)
+        );
     }
 
     #[test]
@@ -4232,9 +4429,15 @@ mod tests {
         submit(&mut app, "1", BOB, Ok(FEE));
         press(&mut app, KeyCode::Char('y'));
         assert_eq!(press(&mut app, KeyCode::Char('q')), None);
-        assert_eq!(app.notice.as_deref(), Some(QUIT_WARNING));
+        assert_eq!(
+            app.notice.as_ref().map(|n| n.text.as_str()),
+            Some(QUIT_WARNING)
+        );
         app.sent(Err("nonce too low".to_owned()));
-        assert_eq!((app.notice.as_deref(), app.quit_armed), (None, false));
+        assert_eq!(
+            (app.notice.as_ref().map(|n| n.text.as_str()), app.quit_armed),
+            (None, false)
+        );
     }
 
     #[test]
@@ -4250,13 +4453,16 @@ mod tests {
             app.tracked(Tracked::Pending);
             assert_eq!(press(&mut app, KeyCode::Char('q')), None);
             assert_eq!(
-                app.notice.as_deref(),
+                app.notice.as_ref().map(|n| n.text.as_str()),
                 Some(
                     "a transfer is still pending; chibi's outbox rebroadcasts it on the next run. press q again to quit"
                 )
             );
             app.tracked(Tracked::Receipt { success: true });
-            assert_eq!((app.notice.as_deref(), app.quit_armed), (None, false));
+            assert_eq!(
+                (app.notice.as_ref().map(|n| n.text.as_str()), app.quit_armed),
+                (None, false)
+            );
             press(&mut app, KeyCode::Enter);
         }
 
@@ -4265,9 +4471,15 @@ mod tests {
         app.sent(Ok(b256!(
             "0x5555555555555555555555555555555555555555555555555555555555555555"
         )));
-        app.notice = Some("saved the keystore".to_owned());
+        app.notice = Some(Notice::persistent(
+            NoticeKind::Success,
+            "saved the keystore",
+        ));
         app.tracked(Tracked::Receipt { success: true });
-        assert_eq!(app.notice.as_deref(), Some("saved the keystore"));
+        assert_eq!(
+            app.notice.as_ref().map(|n| n.text.as_str()),
+            Some("saved the keystore")
+        );
     }
 
     #[test]
@@ -4439,7 +4651,7 @@ mod tests {
         assert_eq!(app.screen, Screen::Waiting);
         assert_eq!(app.sender, Some(ANVIL));
         assert_eq!(
-            app.notice.as_deref(),
+            app.notice.as_ref().map(|n| n.text.as_str()),
             Some(
                 "saved the keystore for 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 to /cfg/keystores/0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266.json"
             )
@@ -4466,13 +4678,16 @@ mod tests {
         assert_eq!(app.screen, Screen::Waiting);
         assert_eq!(app.sender, Some(ANVIL));
         assert_eq!(
-            app.notice,
-            Some(format!(
-                "saved your wallet {ANVIL} to {}, but could not record it in {}: {reason}. start with --keystore {} next time.",
-                path.display(),
-                config.display(),
-                path.display()
-            ))
+            app.notice.as_ref().map(|n| n.text.as_str()),
+            Some(
+                format!(
+                    "saved your wallet {ANVIL} to {}, but could not record it in {}: {reason}. start with --keystore {} next time.",
+                    path.display(),
+                    config.display(),
+                    path.display()
+                )
+                .as_str()
+            )
         );
     }
 
@@ -4601,7 +4816,7 @@ mod tests {
         app.kept(ANVIL, &path);
         assert_eq!(app.screen, Screen::Unlock);
         assert_eq!(
-            app.notice.as_deref(),
+            app.notice.as_ref().map(|n| n.text.as_str()),
             Some(
                 "a keystore for 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 is already at /cfg/keystores/a.json and was not overwritten; enter its password"
             )
@@ -4757,7 +4972,7 @@ mod tests {
         );
         assert_eq!(app.screen, Screen::Waiting);
         assert_eq!(
-            app.notice.as_deref(),
+            app.notice.as_ref().map(|n| n.text.as_str()),
             Some(
                 "watching 0x3499ddf9E66b53Ca484554d5309Bf32521AAE5a7 for this run; could not add it to /etc/chibi/config.toml: the file is read-only. add \"0x3499ddf9E66b53Ca484554d5309Bf32521AAE5a7\" to addresses in that file to keep watching it"
             )
@@ -5548,7 +5763,7 @@ mod tests {
         assert_eq!(app.fee(), Some(Ok(&FEE)));
 
         let t1 = t0 + Duration::from_secs(12);
-        app.health_at(101, 1, t1);
+        app.health_at(101, 1, 1, t1);
         assert_eq!(app.fee(), Some(Ok(&FEE)));
         assert!(!app.is_estimating());
 
@@ -5598,5 +5813,113 @@ mod tests {
         }
         assert_eq!(setup.screen, Screen::Password);
         assert_eq!(setup.key(ctrl('c')), Some(Action::Quit));
+    }
+
+    #[test]
+    fn t_returns_to_sending_from_ready_and_paused_but_types_in_to_and_picker() {
+        let hash = b256!("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let mut app = ready(Network::Sepolia);
+        let t0 = Instant::now();
+        // Without a transfer, t does nothing.
+        assert_eq!(press(&mut app, KeyCode::Char('t')), None);
+        assert_eq!(app.screen, Screen::Ready);
+
+        submit(&mut app, "1", BOB, Ok(FEE));
+        press(&mut app, KeyCode::Char('y'));
+        app.sent_at(Ok(hash), t0);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Ready);
+
+        // On Field::To, t types into the recipient field rather than jumping.
+        app.form.field = Field::To;
+        app.form.to.clear();
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.screen, Screen::Ready);
+        assert_eq!(app.form.to.as_str(), "t");
+
+        // In the token picker, t filters rather than jumping.
+        app.form.field = Field::Token;
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.screen, Screen::Ready);
+        assert_eq!(
+            app.form.picker.as_ref().map(|p| p.filter.as_str()),
+            Some("t")
+        );
+        press(&mut app, KeyCode::Esc);
+
+        // On Field::Amount, t jumps back to Sending.
+        app.form.field = Field::Amount;
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.screen, Screen::Sending);
+
+        // Leaving Sending while no state peer lands on Paused; t still jumps to Sending.
+        app.health_at(101, 4, 0, t0);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.screen, Screen::Paused);
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.screen, Screen::Sending);
+    }
+
+    #[test]
+    fn background_settlement_emits_one_expiring_toast_and_esc_dismisses_persistent_notice() {
+        let hash = b256!("0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let mut app = ready(Network::Sepolia);
+        let t0 = Instant::now();
+        submit(&mut app, "1", BOB, Ok(FEE));
+        press(&mut app, KeyCode::Char('y'));
+        app.sent_at(Ok(hash), t0);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Ready);
+
+        // Background settlement emits one 3s toast.
+        let t1 = t0 + Duration::from_secs(12);
+        app.tracked_at(Tracked::Receipt { success: true }, t1);
+        let notice = app.notice.clone().expect("settlement toast");
+        assert_eq!(notice.kind, NoticeKind::Success);
+        assert_eq!(notice.expires_at, Some(t1 + TOAST_DURATION));
+        assert_eq!(app.next_deadline(), Some(t1 + TOAST_DURATION));
+
+        // Repeated settlement report never duplicates or refreshes the toast.
+        let t2 = t1 + Duration::from_secs(1);
+        app.tracked_at(Tracked::Receipt { success: true }, t2);
+        assert_eq!(app.notice.as_ref(), Some(&notice));
+
+        // Transient toast stays before deadline and clears at deadline in poll_timers.
+        app.poll_timers(t1 + TOAST_DURATION - Duration::from_millis(1));
+        assert!(app.notice.is_some());
+        app.poll_timers(t1 + TOAST_DURATION);
+        assert_eq!(app.notice, None);
+
+        // Failed and dropped background settlements pick Error and Warn kinds.
+        let mut failed = ready(Network::Sepolia);
+        submit(&mut failed, "1", BOB, Ok(FEE));
+        press(&mut failed, KeyCode::Char('y'));
+        failed.sent_at(Ok(hash), t0);
+        press(&mut failed, KeyCode::Esc);
+        failed.tracked_at(Tracked::Receipt { success: false }, t1);
+        assert_eq!(
+            failed.notice.as_ref().map(|n| n.kind),
+            Some(NoticeKind::Error)
+        );
+
+        let mut dropped = ready(Network::Sepolia);
+        submit(&mut dropped, "1", BOB, Ok(FEE));
+        press(&mut dropped, KeyCode::Char('y'));
+        dropped.sent_at(Ok(hash), t0);
+        press(&mut dropped, KeyCode::Esc);
+        dropped.tracked_at(Tracked::Dropped, t1);
+        assert_eq!(
+            dropped.notice.as_ref().map(|n| n.kind),
+            Some(NoticeKind::Warn)
+        );
+
+        // Persistent notice does not expire in poll_timers and dismisses on Esc.
+        app.notice = Some(Notice::persistent(NoticeKind::Warn, "config is read-only"));
+        assert_eq!(app.next_deadline(), None);
+        app.poll_timers(t1 + Duration::from_secs(60));
+        assert!(app.notice.is_some());
+        assert_eq!(press(&mut app, KeyCode::Esc), None);
+        assert_eq!(app.notice, None);
     }
 }

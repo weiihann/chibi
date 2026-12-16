@@ -246,6 +246,11 @@ impl Served {
             url: config.rpc_url(),
         })
     }
+
+    /// The JSON-RPC URL wallets connect to.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
 }
 
 /// Starts the node, reporting on `progress`, and serves JSON-RPC until `shutdown` resolves
