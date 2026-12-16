@@ -1034,14 +1034,14 @@ impl App {
     }
 
     /// The earliest instant at which a pending debounce window, Excited timer, or notice toast
-    /// expires.
-    pub fn next_deadline(&self) -> Option<Instant> {
+    /// expires. Quote and ENS debounce deadlines are armed only while `node_ready`.
+    pub fn next_deadline(&self, node_ready: bool) -> Option<Instant> {
         let excited = if self.screen == Screen::Excited && self.serving {
             self.excited_since.map(|since| since + EXCITED_FOR)
         } else {
             None
         };
-        let resolve = if self.screen == Screen::Ready {
+        let resolve = if node_ready && self.screen == Screen::Ready && self.ens_resolver.is_some() {
             match self.resolve {
                 ResolveState::Debouncing { due, .. } => Some(due),
                 ResolveState::Idle
@@ -1052,7 +1052,7 @@ impl App {
         } else {
             None
         };
-        let quote = if self.screen == Screen::Ready {
+        let quote = if node_ready && self.screen == Screen::Ready {
             match self.quote {
                 QuoteState::Debouncing { due, .. } => Some(due),
                 QuoteState::Idle | QuoteState::InFlight { .. } | QuoteState::Ready { .. } => None,
@@ -1244,9 +1244,14 @@ impl App {
     }
 
     /// Whether `s` on `History(Detail)` can safely prefill the send form with the entry's
-    /// counterparty: wallet mode only, never on bait rows or missing counterparties.
+    /// counterparty: wallet mode only, never while signing is in flight, on bait rows, or without
+    /// a safe counterparty.
     pub fn can_send_to_counterparty(&self) -> bool {
         self.sender.is_some()
+            && !self
+                .sending
+                .as_ref()
+                .is_some_and(|sending| sending.state == SendState::Signing)
             && self
                 .selected_history_entry()
                 .is_some_and(|entry| !entry.warning && entry.counterparty.is_some())
@@ -1449,7 +1454,7 @@ impl App {
             && self.serving
             && self
                 .excited_since
-                .is_some_and(|since| now.duration_since(since) >= EXCITED_FOR)
+                .is_some_and(|since| now.saturating_duration_since(since) >= EXCITED_FOR)
         {
             self.screen = self.form_screen();
         }
@@ -2586,10 +2591,9 @@ impl App {
                         }
                     }
                     Key::Char('s') => {
-                        if self.sender.is_some()
+                        if self.can_send_to_counterparty()
                             && let Some(addr) = self
                                 .selected_history_entry()
-                                .filter(|entry| !entry.warning)
                                 .and_then(|entry| entry.counterparty)
                         {
                             self.form.to.set(addr.to_checksum(None));
@@ -3137,6 +3141,8 @@ impl App {
             self.notice = Some(Notice::persistent(NoticeKind::Warn, QUIT_WARNING));
             return None;
         }
+        self.quote = QuoteState::Idle;
+        self.resolve = ResolveState::Idle;
         Some(Action::Quit)
     }
 
@@ -3490,14 +3496,10 @@ enum Key {
 }
 
 impl Key {
-    /// The key a terminal key event means here: Tab moves like Down; Ctrl+H is Backspace
-    /// (crossterm decodes the ^H byte some terminals send for Backspace as Ctrl+H); Ctrl+L
-    /// toggles the log drawer; Ctrl+W, Alt+Backspace and Ctrl+Backspace erase a word; Ctrl+U
-    /// clears the field; Ctrl+K erases to end of line; Ctrl+A/Home and Ctrl+E/End jump to
-    /// ends; Ctrl+D/Delete deletes forward; Ctrl/Alt+Left/Right and Alt+B/Alt+F jump by word;
-    /// F1 toggles Help everywhere post-unlock. `None` for keys the TUI ignores, among them
-    /// every other character typed with Ctrl but not Alt (Ctrl+Alt is how AltGr characters
-    /// arrive, so those type).
+    /// Maps a terminal key event into a TUI key, or `None` when ignored.
+    ///
+    /// Crossterm decodes the `^H` byte some terminals send for Backspace as `Ctrl+H`, and `AltGr`
+    /// characters arrive as `Ctrl+Alt` so only `Ctrl`-without-`Alt` characters are ignored.
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "crossterm has many keys the TUI ignores"
@@ -6180,7 +6182,6 @@ mod tests {
         app.key(ctrl('k'));
         assert_eq!(app.form.to.as_str(), "");
 
-        // Word-jump works on text inputs but is ignored on secret inputs.
         typed(&mut app, "alpha beta");
         app.key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
         app.key(ctrl('d'));
@@ -6193,7 +6194,6 @@ mod tests {
         typed(&mut unlock, "one two");
         unlock.key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
         unlock.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
-        // Cursor stays at the end because word-jump is disabled on secrets.
         press(&mut unlock, KeyCode::Char('3'));
         assert_eq!(unlock.password.as_str(), "one two3");
         press(&mut unlock, KeyCode::Left);
@@ -6245,7 +6245,6 @@ mod tests {
         assert_eq!(picker.highlighted, Asset::Token(TKN));
         press(&mut app, KeyCode::Esc);
 
-        // History overlay suppresses paste onto the underlying form.
         let mut hist = with_history(ready(Network::Sepolia));
         press(&mut hist, KeyCode::Char('h'));
         hist.paste("123", now);
@@ -6336,14 +6335,14 @@ mod tests {
         app.paste(BOB, t0);
         app.form.field = Field::Amount;
         app.key_at(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), t0);
-        assert_eq!(app.next_deadline(), Some(t0 + QUOTE_DEBOUNCE));
+        assert_eq!(app.next_deadline(true), Some(t0 + QUOTE_DEBOUNCE));
         assert!(app.is_estimating());
         assert_eq!(app.estimate_request(t0 + Duration::from_millis(249)), None);
 
         let t1 = t0 + Duration::from_millis(100);
         app.key_at(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE), t1);
         app.key_at(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE), t1);
-        assert_eq!(app.next_deadline(), Some(t1 + QUOTE_DEBOUNCE));
+        assert_eq!(app.next_deadline(true), Some(t1 + QUOTE_DEBOUNCE));
         assert_eq!(app.estimate_request(t0 + QUOTE_DEBOUNCE), None);
 
         let t2 = t1 + QUOTE_DEBOUNCE;
@@ -6357,7 +6356,6 @@ mod tests {
             })
         );
 
-        // Edit amount while the first quote is in flight; stale reply must not clear the new InFlight.
         app.key_at(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), t2);
         app.key_at(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), t2);
         let t3 = t2 + QUOTE_DEBOUNCE;
@@ -6395,7 +6393,6 @@ mod tests {
         assert_eq!(app.fee(), Some(Ok(&FEE)));
         assert!(!app.is_estimating());
 
-        // Enter flushes a pending debounce immediately instead of waiting 250 ms.
         app.key_at(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), t3);
         app.key_at(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE), t3);
         assert_eq!(app.estimate_request(t3), None);
@@ -6508,7 +6505,6 @@ mod tests {
         let hash = b256!("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         let mut app = ready(Network::Sepolia);
         let t0 = Instant::now();
-        // Without a transfer, t does nothing.
         assert_eq!(press(&mut app, KeyCode::Char('t')), None);
         assert_eq!(app.screen, Screen::Ready);
 
@@ -6518,14 +6514,12 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.screen, Screen::Ready);
 
-        // On Field::To, t types into the recipient field rather than jumping.
         app.form.field = Field::To;
         app.form.to.clear();
         press(&mut app, KeyCode::Char('t'));
         assert_eq!(app.screen, Screen::Ready);
         assert_eq!(app.form.to.as_str(), "t");
 
-        // In the token picker, t filters rather than jumping.
         app.form.field = Field::Token;
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('t'));
@@ -6533,12 +6527,10 @@ mod tests {
         assert_eq!(picker_ref(&app).map(|p| p.filter.as_str()), Some("t"));
         press(&mut app, KeyCode::Esc);
 
-        // On Field::Amount, t jumps back to Sending.
         app.form.field = Field::Amount;
         press(&mut app, KeyCode::Char('t'));
         assert_eq!(app.screen, Screen::Sending);
 
-        // Leaving Sending while no state peer lands on Paused; t still jumps to Sending.
         app.health_at(101, 4, 0, t0);
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.screen, Screen::Paused);
@@ -6557,26 +6549,22 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.screen, Screen::Ready);
 
-        // Background settlement emits one 3s toast.
         let t1 = t0 + Duration::from_secs(12);
         app.tracked_at(Tracked::Receipt { success: true }, t1);
         let notice = app.notice.clone().expect("settlement toast");
         assert_eq!(notice.kind, NoticeKind::Success);
         assert_eq!(notice.expires_at, Some(t1 + TOAST_DURATION));
-        assert_eq!(app.next_deadline(), Some(t1 + TOAST_DURATION));
+        assert_eq!(app.next_deadline(true), Some(t1 + TOAST_DURATION));
 
-        // Repeated settlement report never duplicates or refreshes the toast.
         let t2 = t1 + Duration::from_secs(1);
         app.tracked_at(Tracked::Receipt { success: true }, t2);
         assert_eq!(app.notice.as_ref(), Some(&notice));
 
-        // Transient toast stays before deadline and clears at deadline in poll_timers.
         app.poll_timers(t1 + TOAST_DURATION - Duration::from_millis(1));
         assert!(app.notice.is_some());
         app.poll_timers(t1 + TOAST_DURATION);
         assert_eq!(app.notice, None);
 
-        // Failed and dropped background settlements pick Error and Warn kinds.
         let mut failed = ready(Network::Sepolia);
         submit(&mut failed, "1", BOB, Ok(FEE));
         press(&mut failed, KeyCode::Char('y'));
@@ -6599,9 +6587,8 @@ mod tests {
             Some(NoticeKind::Warn)
         );
 
-        // Persistent notice does not expire in poll_timers and dismisses on Esc.
         app.notice = Some(Notice::persistent(NoticeKind::Warn, "config is read-only"));
-        assert_eq!(app.next_deadline(), None);
+        assert_eq!(app.next_deadline(true), None);
         app.poll_timers(t1 + Duration::from_secs(60));
         assert!(app.notice.is_some());
         assert_eq!(press(&mut app, KeyCode::Esc), None);
@@ -6631,7 +6618,6 @@ mod tests {
             })
         );
 
-        // [1] / c copies checksummed address and bumps seq + sets 3s toast.
         app.key_at(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), t0);
         assert_eq!(
             app.pending_clipboard,
@@ -6645,7 +6631,6 @@ mod tests {
             Some((NoticeKind::Success, "copied address"))
         );
 
-        // [2] / u copies RPC URL.
         app.key_at(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), t0);
         assert_eq!(
             app.pending_clipboard,
@@ -6655,7 +6640,6 @@ mod tests {
             })
         );
 
-        // [3] copies ENS name.
         app.key_at(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE), t0);
         assert_eq!(
             app.pending_clipboard,
@@ -6665,7 +6649,6 @@ mod tests {
             })
         );
 
-        // j / Down + Enter copies selected row.
         app.key_at(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), t0);
         app.key_at(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), t0);
         assert_eq!(
@@ -6676,7 +6659,6 @@ mod tests {
             })
         );
 
-        // r or Esc closes Receive.
         app.key_at(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), t0);
         assert_eq!(app.overlay, Overlay::None);
     }
@@ -6685,7 +6667,6 @@ mod tests {
     fn help_modal_opens_with_question_mark_and_f1_including_from_to_field_and_scrolls() {
         let mut app = ready(Network::Sepolia);
         app.form.field = Field::To;
-        // '?' types into Field::To rather than opening Help; F1 opens Help everywhere.
         press(&mut app, KeyCode::Char('?'));
         assert_eq!(app.form.to.as_str(), "?");
         assert_eq!(app.overlay, Overlay::None);
@@ -6704,7 +6685,6 @@ mod tests {
         press(&mut app, KeyCode::F(1));
         assert_eq!(app.overlay, Overlay::None);
 
-        // On non-To field, '?' opens and closes Help.
         app.form.field = Field::Amount;
         press(&mut app, KeyCode::Char('?'));
         assert_eq!(app.overlay, Overlay::Help { scroll: 0 });
@@ -6717,7 +6697,6 @@ mod tests {
         let mut app = ready(Network::Sepolia);
         assert_eq!(app.log_drawer, LogDrawer::Closed);
 
-        // L opens closed drawer and focuses it.
         press(&mut app, KeyCode::Char('L'));
         assert_eq!(
             app.log_drawer,
@@ -6738,7 +6717,6 @@ mod tests {
         press(&mut app, KeyCode::PageDown);
         assert_eq!(app.log_drawer.offset_from_bottom(), 979);
 
-        // Esc unfocuses while preserving offset_from_bottom.
         press(&mut app, KeyCode::Esc);
         assert_eq!(
             app.log_drawer,
@@ -6748,7 +6726,6 @@ mod tests {
             }
         );
 
-        // Re-focus with L, then open Help -> drawer unfocuses while preserving offset.
         press(&mut app, KeyCode::Char('L'));
         assert!(app.log_drawer.is_focused());
         press(&mut app, KeyCode::Char('?'));
@@ -6762,7 +6739,6 @@ mod tests {
         );
         press(&mut app, KeyCode::Esc);
 
-        // End / G jumps back to live tail (0), Ctrl+L closes drawer.
         press(&mut app, KeyCode::Char('L'));
         press(&mut app, KeyCode::Char('G'));
         assert_eq!(app.log_drawer.offset_from_bottom(), 0);
@@ -6785,7 +6761,6 @@ mod tests {
         assert_eq!(app.history_request(false), Some(addrs[0]));
         app.history_read(addrs[0], Some(history_lines(2)));
 
-        // j, PgDn, G, g move watch_selected and immediately retarget history_request(false).
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(app.watch_selected, 1);
         assert_eq!(app.history_account(), Some(addrs[1]));
@@ -6798,7 +6773,6 @@ mod tests {
         assert_eq!(app.watch_selected, 14);
         assert_eq!(app.history_account(), Some(addrs[14]));
 
-        // c copies selected address; r opens Receive for selected address.
         app.key_at(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), t0);
         assert_eq!(
             app.pending_clipboard.as_ref().map(|w| w.text.as_str()),
@@ -6824,7 +6798,6 @@ mod tests {
         app.health(101, 0);
         assert_eq!(app.screen, Screen::Paused);
 
-        // h opens History directly while Paused and requests SQLite read immediately.
         press(&mut app, KeyCode::Char('h'));
         assert_eq!(app.overlay, Overlay::History(HistoryView::List));
         assert_eq!(app.history_request(false), Some(SENDER));
@@ -6891,14 +6864,12 @@ mod tests {
             }),
         );
 
-        // c in List copies selected tx hash.
         app.key_at(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), t0);
         assert_eq!(
             app.pending_clipboard.as_ref().map(|w| w.text.as_str()),
             Some(hash.to_string().as_str())
         );
 
-        // Enter bait row -> s must be ignored and can_send_to_counterparty is false.
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
         assert!(!app.can_send_to_counterparty());
@@ -6909,7 +6880,6 @@ mod tests {
         );
         assert_eq!(app.form.to.as_str(), "");
 
-        // Go back to normal row -> c copies hash, e copies explorer URL, s prefills Ready form.
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Up);
         press(&mut app, KeyCode::Enter);
@@ -6928,7 +6898,6 @@ mod tests {
         assert_eq!(app.form.field, Field::Amount);
         assert_eq!(errors(&app), [None, None, None]);
 
-        // In watch-only mode, s is blocked even on a normal entry with counterparty.
         let mut watch = with_history(watching());
         press(&mut watch, KeyCode::Char('h'));
         watch.history_request(false);
@@ -6959,7 +6928,6 @@ mod tests {
         app.sent_at(Ok(hash), t0);
         assert_eq!(app.screen, Screen::Sending);
 
-        // Pending: c copies hash, e does nothing (unverified).
         app.key_at(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), t0);
         assert_eq!(
             app.pending_clipboard.as_ref().map(|w| w.text.as_str()),
@@ -6969,12 +6937,90 @@ mod tests {
         app.key_at(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), t0);
         assert_eq!(app.pending_clipboard.as_ref().unwrap().seq, seq);
 
-        // Verified Succeeded: e copies explorer URL.
         app.tracked_at(Tracked::Receipt { success: true }, t0);
         app.key_at(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), t0);
         assert_eq!(
             app.pending_clipboard.as_ref().map(|w| w.text.as_str()),
             Some(app.explorer.tx_url(hash).as_str())
         );
+    }
+
+    #[test]
+    fn history_detail_s_is_blocked_while_transfer_is_signing() {
+        let t0 = Instant::now();
+        let hash = b256!("0x3333333333333333333333333333333333333333333333333333333333333333");
+        let friend = address!("0x000000000000000000000000000000000000cafe");
+        let mut normal = entry(10);
+        normal.hash = Some(hash);
+        normal.counterparty = Some(friend);
+
+        let mut app = with_history(ready(Network::Sepolia));
+        submit(&mut app, "1", BOB, Ok(FEE));
+        assert!(matches!(
+            press(&mut app, KeyCode::Char('y')),
+            Some(Action::Send(..))
+        ));
+        assert_eq!(app.screen, Screen::Sending);
+        assert_eq!(
+            app.sending.as_ref().map(|s| &s.state),
+            Some(&SendState::Signing)
+        );
+
+        press(&mut app, KeyCode::Char('h'));
+        app.history_request(false);
+        app.history_read(
+            SENDER,
+            Some(HistoryLines {
+                coverage: "history".to_owned(),
+                entries: vec![normal],
+            }),
+        );
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.can_send_to_counterparty());
+        app.key_at(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), t0);
+        assert_eq!(app.screen, Screen::Sending);
+        assert_eq!(
+            app.overlay,
+            Overlay::History(HistoryView::Detail { first: 0 })
+        );
+        assert_eq!(app.form.to.as_str(), BOB);
+
+        app.sent_at(Ok(hash), t0);
+        assert!(app.can_send_to_counterparty());
+        app.key_at(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), t0);
+        assert_eq!(app.screen, Screen::Ready);
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.form.to.as_str(), friend.to_checksum(None));
+    }
+
+    #[test]
+    fn next_deadline_ignores_debounces_until_node_is_ready_and_clears_on_quit() {
+        let mut app = ready(Network::Sepolia);
+        let t0 = Instant::now();
+        app.form.field = Field::To;
+        app.paste(BOB, t0);
+        app.form.field = Field::Amount;
+        app.paste("1", t0);
+        assert_eq!(app.next_deadline(true), Some(t0));
+        assert_eq!(app.next_deadline(false), None);
+
+        app.form.field = Field::To;
+        app.form.to.clear();
+        app.paste("alice.eth", t0);
+        assert_eq!(app.next_deadline(true), Some(t0));
+        assert_eq!(app.next_deadline(false), None);
+
+        app.notice = Some(Notice::toast(NoticeKind::Success, "copied", t0));
+        assert_eq!(app.next_deadline(false), Some(t0 + TOAST_DURATION));
+        app.notice = None;
+
+        assert_eq!(
+            app.key_at(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), t0),
+            Some(Action::Quit)
+        );
+        assert_eq!(app.quote, QuoteState::Idle);
+        assert_eq!(app.resolve, ResolveState::Idle);
+        assert_eq!(app.next_deadline(true), None);
+        assert_eq!(app.next_deadline(false), None);
     }
 }

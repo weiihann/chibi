@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tracing_subscriber::fmt::MakeWriter;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use self::app::{
     Action, App, Balances, CAT_FRAME, HistoryCache, HistoryLines, Notice, NoticeKind, QuoteId,
@@ -638,8 +638,9 @@ impl Ui<'_> {
                             (self.app.width, self.app.height) = (width, height);
                             continue;
                         }
-                        Some(Event::Paste(text)) => {
+                        Some(Event::Paste(mut text)) => {
                             self.app.paste(&text, now());
+                            text.zeroize();
                             continue;
                         }
                         Some(Event::Key(key)) => key,
@@ -790,7 +791,7 @@ impl Ui<'_> {
         let ui: eyre::Result<eyre::Result<()>> = async {
             loop {
                 self.draw()?;
-                let deadline = self.app.next_deadline();
+                let deadline = self.app.next_deadline(node.is_some() && quit.is_some());
                 tokio::select! {
                     joined = &mut serving => {
                         return Ok(match joined {
@@ -935,29 +936,28 @@ impl Ui<'_> {
                     };
                     refresh_history(data_dir, self.app.chain_id, reader, &mut tasks);
                 }
-                let Session::Wallet(signer) = &session else {
-                    continue;
-                };
-                let at = now();
-                if let (Some(node), Some(resolver), Some((id, name))) =
-                    (&node, resolver, self.app.resolve_request(at))
-                {
-                    let node = node.clone();
-                    let from = signer.address();
-                    tasks.spawn(async move {
-                        let resolved = transfer::resolve(&node, resolver, from, &name).await;
-                        Done::Resolved(id, resolved)
-                    });
-                }
-                if let (Some(node), Some((id, quote))) = (&node, self.app.estimate_request(at)) {
-                    let node = node.clone();
-                    let from = signer.address();
-                    tasks.spawn(async move {
-                        let quoted = transfer::quote(&node, from, &quote)
-                            .await
-                            .map_err(|err| err.to_string());
-                        Done::Estimated(id, quoted)
-                    });
+                if let (Some(node), Session::Wallet(signer)) = (&node, &session) {
+                    let at = now();
+                    if let Some(resolver) = resolver
+                        && let Some((id, name)) = self.app.resolve_request(at)
+                    {
+                        let node = node.clone();
+                        let from = signer.address();
+                        tasks.spawn(async move {
+                            let resolved = transfer::resolve(&node, resolver, from, &name).await;
+                            Done::Resolved(id, resolved)
+                        });
+                    }
+                    if let Some((id, quote)) = self.app.estimate_request(at) {
+                        let node = node.clone();
+                        let from = signer.address();
+                        tasks.spawn(async move {
+                            let quoted = transfer::quote(&node, from, &quote)
+                                .await
+                                .map_err(|err| err.to_string());
+                            Done::Estimated(id, quoted)
+                        });
+                    }
                 }
             }
         }
@@ -1558,7 +1558,6 @@ mod tests {
             input,
             logs: &logs,
         };
-        // Pick Existing -> enter path -> try unlocking -> see inline error without aborting.
         input_tx.send(Event::Key(KeyCode::Enter.into())).unwrap();
         input_tx
             .send(Event::Paste(bad.display().to_string()))
@@ -1710,7 +1709,6 @@ mod tests {
             Some(key_path.clone())
         );
 
-        // Read-only config: unlock still succeeds and sets a non-fatal notice.
         let ro_config = dir.path().join("ro.toml");
         std::fs::write(&ro_config, "network = \"sepolia\"\n").unwrap();
         std::fs::set_permissions(&ro_config, std::fs::Permissions::from_mode(0o400)).unwrap();
@@ -1794,7 +1792,6 @@ mod tests {
             })
         });
 
-        // First copy emits once; redrawing with the same seq emits nothing again.
         app.copy("0x1111".to_owned(), "address", t0);
         views
             .send(View::new(&app, LogSnapshot::default(), t0))
@@ -1807,7 +1804,6 @@ mod tests {
             .send(View::new(&app, LogSnapshot::default(), t0))
             .unwrap();
 
-        // Second copy bumps seq and emits once more.
         app.copy("0x2222".to_owned(), "tx hash", t0);
         views
             .send(View::new(&app, LogSnapshot::default(), t0))
@@ -1828,19 +1824,16 @@ mod tests {
         for n in 0..1_005 {
             writeln!(buffer.make_writer(), "line {n}").unwrap();
         }
-        // Live tail (offset 0) shows the newest 10 lines.
         let (lines, total, offset) = buffer.window(10, 0);
         assert_eq!((total, offset), (1_000, 0));
         assert_eq!(lines[0], "line 995");
         assert_eq!(lines[9], "line 1004");
 
-        // Scrolling to the top clamps at 990 and exposes the oldest retained line ("line 5").
         let (oldest, total, offset) = buffer.window(10, 5_000);
         assert_eq!((total, offset), (1_000, 990));
         assert_eq!(oldest[0], "line 5");
         assert_eq!(oldest[9], "line 14");
 
-        // Intermediate offset returns the exact middle window.
         let (mid, total, offset) = buffer.window(10, 500);
         assert_eq!((total, offset), (1_000, 500));
         assert_eq!(mid[0], "line 495");
@@ -1888,8 +1881,6 @@ mod tests {
             rpc_url: None,
         };
 
-        // Wait for the initial read of `first` (consuming the t=0 tick), then move to `second`
-        // and verify its history loads well under the 1 s tick interval.
         let (result, elapsed) =
             tokio::join!(ui.drive(node_task, Session::Watch, dir.path()), async {
                 loop {
@@ -1936,5 +1927,217 @@ mod tests {
                 .map(|(addr, _)| *addr),
             Some(second)
         );
+    }
+
+    #[tokio::test]
+    async fn drive_keeps_requests_debouncing_while_node_is_none_and_dispatches_once_node_arrives() {
+        let signer = PrivateKeySigner::from_slice(&[0x42; 32]).unwrap();
+        let sender = signer.address();
+        let bob = address!("0x0000000000000000000000000000000000000b0b");
+        let fixture = Fixture::genesis([(sender, WorldAccount::eoa(eth(3)))]);
+        let dir = tempfile::tempdir().unwrap();
+        let (node, follower) = Node::with_parts(
+            Fixture::spec(&[]),
+            fixture.peers(),
+            fixture.heads(),
+            Disk::open(dir.path()).unwrap(),
+            &Watchlist {
+                addresses: vec![sender],
+                contracts: Vec::new(),
+                history: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let ready_app = |t0: Instant| {
+            let mut app = App::new(Network::Sepolia, 11_155_111, &[], false);
+            app.unlocked(Ok(sender));
+            app.startup(Startup::Serving, t0);
+            app.tick(t0 + app::EXCITED_FOR);
+            app.health_at(0, 1, 1, t0);
+            app.balances_at(
+                Balances {
+                    eth: Some(eth(3)),
+                    tokens: Vec::new(),
+                    name: None,
+                },
+                t0,
+            );
+            assert_eq!(app.screen, app::Screen::Ready);
+            app
+        };
+
+        let t0 = now();
+        let app = ready_app(t0);
+        let (views, mut latest) = watch::channel(View::new(&app, LogSnapshot::default(), t0));
+        let (input_tx, input) = mpsc::unbounded_channel();
+        let logs = LogBuffer::default();
+        let mut ui = Ui {
+            views,
+            app,
+            input,
+            logs: &logs,
+        };
+        let progress = watch::Sender::new(Startup::Serving);
+        let startup = progress.subscribe();
+        let (quit, _quit_rx) = oneshot::channel();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (_node_tx, node_rx) = oneshot::channel::<Node<chibi_node::fixture::FixturePeers>>();
+        let task = tokio::spawn(async move {
+            let _ = stop_rx.await;
+            Ok(())
+        });
+        let node_task = NodeTask {
+            task,
+            startup,
+            node: node_rx,
+            quit,
+            rpc_url: None,
+        };
+        let (result, ()) = tokio::join!(
+            ui.drive(
+                node_task,
+                Session::Wallet(Arc::new(signer.clone())),
+                dir.path()
+            ),
+            async {
+                input_tx.send(Event::Paste("1".to_owned())).unwrap();
+                input_tx.send(Event::Key(KeyCode::Tab.into())).unwrap();
+                input_tx.send(Event::Paste("alice.eth".to_owned())).unwrap();
+                loop {
+                    latest.changed().await.unwrap();
+                    if format!("{:?}", *latest.borrow()).contains("resolving...") {
+                        break;
+                    }
+                }
+                let _ = stop_tx.send(());
+            }
+        );
+        result.unwrap();
+        assert!(
+            matches!(ui.app.resolve, app::ResolveState::Debouncing { .. }),
+            "ENS resolve must stay Debouncing while node is None: {:?}",
+            ui.app.resolve
+        );
+
+        let (views, mut latest) = watch::channel(View::new(&ui.app, LogSnapshot::default(), now()));
+        let (input_tx, input) = mpsc::unbounded_channel();
+        let mut ui = Ui {
+            views,
+            app: ui.app,
+            input,
+            logs: &logs,
+        };
+        let progress = watch::Sender::new(Startup::Serving);
+        let startup = progress.subscribe();
+        let (quit, quit_rx) = oneshot::channel();
+        let (node_tx, node_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = quit_rx.await;
+            Ok(())
+        });
+        let node_task = NodeTask {
+            task,
+            startup,
+            node: node_rx,
+            quit,
+            rpc_url: None,
+        };
+        let node_for_ens = node.clone();
+        let (result, ()) = tokio::join!(
+            ui.drive(
+                node_task,
+                Session::Wallet(Arc::new(signer.clone())),
+                dir.path()
+            ),
+            async {
+                let _ = node_tx.send(node_for_ens);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        latest.changed().await.unwrap();
+                        if !format!("{:?}", *latest.borrow()).contains("resolving...") {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .expect("ENS request must dispatch and settle once node arrives");
+                input_tx
+                    .send(Event::Key(crossterm::event::KeyEvent::new(
+                        KeyCode::Char('c'),
+                        crossterm::event::KeyModifiers::CONTROL,
+                    )))
+                    .unwrap();
+            }
+        );
+        result.unwrap();
+        assert!(
+            !matches!(
+                ui.app.resolve,
+                app::ResolveState::Debouncing { .. } | app::ResolveState::InFlight { .. }
+            ),
+            "ENS resolve should have settled after node arrived: {:?}",
+            ui.app.resolve
+        );
+
+        let app = ready_app(now());
+        let (views, mut latest) = watch::channel(View::new(&app, LogSnapshot::default(), now()));
+        let (input_tx, input) = mpsc::unbounded_channel();
+        let mut ui = Ui {
+            views,
+            app,
+            input,
+            logs: &logs,
+        };
+        let progress = watch::Sender::new(Startup::Serving);
+        let startup = progress.subscribe();
+        let (quit, quit_rx) = oneshot::channel();
+        let (node_tx, node_rx) = oneshot::channel();
+        let node_for_quote = node.clone();
+        let task = tokio::spawn(async move {
+            let _ = quit_rx.await;
+            drop((node, follower));
+            Ok(())
+        });
+        let node_task = NodeTask {
+            task,
+            startup,
+            node: node_rx,
+            quit,
+            rpc_url: None,
+        };
+        let (result, ()) = tokio::join!(
+            ui.drive(node_task, Session::Wallet(Arc::new(signer)), dir.path()),
+            async {
+                input_tx.send(Event::Paste("1".to_owned())).unwrap();
+                input_tx.send(Event::Key(KeyCode::Tab.into())).unwrap();
+                input_tx.send(Event::Paste(bob.to_checksum(None))).unwrap();
+                loop {
+                    latest.changed().await.unwrap();
+                    if format!("{:?}", *latest.borrow()).contains("estimating...") {
+                        break;
+                    }
+                }
+                let _ = node_tx.send(node_for_quote);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        latest.changed().await.unwrap();
+                        if format!("{:?}", *latest.borrow()).contains("21000 gas") {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .expect("quote must dispatch and settle once node arrives");
+                input_tx
+                    .send(Event::Key(crossterm::event::KeyEvent::new(
+                        KeyCode::Char('c'),
+                        crossterm::event::KeyModifiers::CONTROL,
+                    )))
+                    .unwrap();
+            }
+        );
+        result.unwrap();
     }
 }

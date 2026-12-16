@@ -29,7 +29,7 @@ impl TextInput {
     }
 
     /// The cursor's byte offset in [`Self::as_str`].
-    #[allow(dead_code, reason = "part of the cursor input API and used in tests")]
+    #[cfg(test)]
     pub const fn cursor_byte(&self) -> usize {
         self.cursor
     }
@@ -46,7 +46,6 @@ impl TextInput {
     }
 
     /// Replaces the text and places the cursor at its end.
-    #[allow(dead_code, reason = "used by tests and upcoming prefill callers")]
     pub fn set(&mut self, text: impl Into<String>) {
         self.text = text.into();
         self.cursor = self.text.len();
@@ -560,7 +559,6 @@ mod tests {
         assert_eq!(secret.as_str(), "alpha béta gamma");
         assert_zero_tail(&secret);
 
-        // Move left into the middle and backspace / delete / erase_word / erase_to_end.
         for _ in 0..6 {
             assert!(secret.move_left());
         }
@@ -607,10 +605,8 @@ mod tests {
         );
         assert_eq!(phrase.masked_parts(), (59, false, 0));
 
-        // Pasting whitespace-only changes nothing.
         assert!(!phrase.paste("  \r\n\t  ", true));
 
-        // Pasting mid-phrase preserves word separation without duplicating spaces.
         phrase.clear();
         assert!(phrase.paste("word1 word3", true));
         for _ in 0..6 {
@@ -619,12 +615,10 @@ mod tests {
         assert!(phrase.paste("  word2\n", true));
         assert_eq!(phrase.as_str(), "word1 word2 word3");
 
-        // Password paste strips newlines and control characters without collapsing spaces.
         let mut password = SecretInput::with_capacity(16);
         assert!(password.paste("pa  ss\r\n\x07word", false));
         assert_eq!(password.as_str(), "pa  ssword");
 
-        // Fixed byte capacity stops cleanly without splitting UTF-8 or reallocating.
         let ptr = password.as_ptr();
         assert!(password.paste("éééééé", false));
         assert_eq!(password.as_ptr(), ptr);

@@ -1,13 +1,10 @@
 //! The pixel cats: sprites stamped on a 22x16 canvas of palette keys, drawn two pixels to a
 //! terminal cell with half blocks in 24-bit colour.
 
-use std::ffi::OsString;
 use std::ops::Range;
 
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-
-use crate::style::ColorProfile;
 
 /// Canvas width in pixels, one per column.
 pub const WIDTH: usize = 22;
@@ -219,13 +216,6 @@ fn colour(key: u8) -> Option<Color> {
         .iter()
         .find(|&&(palette_key, _)| palette_key == key)
         .map(|&(_, colour)| colour)
-}
-
-/// Whether the terminal draws 24-bit colour and colour is wanted: `COLORTERM` is
-/// `truecolor` or `24bit` and `NO_COLOR` is unset.
-#[allow(dead_code, reason = "delegates to ColorProfile::detect_tui")]
-pub fn supported(env: impl Fn(&str) -> Option<OsString>) -> bool {
-    ColorProfile::detect_tui(env).supports_pixel_cats()
 }
 
 #[cfg(test)]
@@ -442,22 +432,5 @@ mod tests {
             ["▀▀  ", "  ▀▀"]
         );
         assert_eq!(Bounds::of(&[[b'.'; WIDTH]; HEIGHT]), None);
-    }
-
-    #[test]
-    fn pixels_need_24_bit_colour_and_no_no_color() {
-        let env = |colorterm: Option<&str>, no_color: Option<&str>| {
-            supported(|key| match key {
-                "COLORTERM" => colorterm.map(OsString::from),
-                "NO_COLOR" => no_color.map(OsString::from),
-                _ => None,
-            })
-        };
-        assert!(env(Some("truecolor"), None));
-        assert!(env(Some("24bit"), None));
-        assert!(!env(Some("truecolor"), Some("1")));
-        assert!(!env(Some("24bit"), Some("")));
-        assert!(!env(Some("256"), None));
-        assert!(!env(None, None));
     }
 }

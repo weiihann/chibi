@@ -640,11 +640,11 @@ enum Row {
     Text(Line<'static>),
     /// A line in a style, wrapped at spaces, each continuation [`HANGING_INDENT`] in.
     Hanging(String, Style),
-    /// A labelled detail row rendered directly from [`DetailLine::Field`] with distinct label
-    /// and value styles and hanging continuations.
+    /// A labelled row rendered with distinct label and value styles and hanging continuations.
     DetailField {
         label: &'static str,
         value: String,
+        label_width: usize,
         label_style: Style,
         value_style: Style,
     },
@@ -672,12 +672,14 @@ impl Row {
             Self::DetailField {
                 label,
                 value,
+                label_width,
                 label_style,
                 value_style,
             } => {
                 return lines.extend(hanging_field(
                     label,
                     &value,
+                    label_width,
                     label_style,
                     value_style,
                     width,
@@ -1531,11 +1533,11 @@ pub fn help_end(app: &App) -> usize {
     let notice = notice_view(app).map(|notice| notice_paragraph(&notice, area.width, theme));
     let keys = keys(app);
     let ([body, ..], _) = split(area, &keys, notice.as_ref(), pane, theme);
-    let rows = help_rows(app, theme);
-    let rect = help_modal_rect(body);
-    let inner_w = rect.width.saturating_sub(4).max(1);
-    let inner_h = usize::from(rect.height.saturating_sub(2));
-    laid_out(rows, inner_w).len().saturating_sub(inner_h)
+    if body.width < 12 || body.height < 5 {
+        return 0;
+    }
+    let (_, laid, inner_h) = help_layout(help_rows(app, theme), body);
+    laid.len().saturating_sub(inner_h)
 }
 
 /// Formats `address` in checksummed hex grouped into 4-character blocks after `0x` for visual
@@ -1646,12 +1648,13 @@ fn receive_modal(app: &App, receive: &ReceiveModal, theme: Theme) -> Modal {
 
 /// Structured rows for the scrollable Help modal.
 fn help_rows(app: &App, theme: Theme) -> Vec<Row> {
-    let section = |title: &'static str| Row::Text(Line::styled(title, theme.label_focused()));
-    let entry = |key: &'static str, desc: &'static str| {
-        Row::Text(Line::from(vec![
-            Span::styled(format!("  {key:<18}"), theme.keycap()),
-            Span::raw(desc),
-        ]))
+    let section = |title: &'static str| Row::Hanging(title.to_owned(), theme.label_focused());
+    let entry = |key: &'static str, desc: &'static str| Row::DetailField {
+        label: key,
+        value: desc.to_owned(),
+        label_width: 17,
+        label_style: theme.keycap(),
+        value_style: Style::new(),
     };
     let telemetry = &app.telemetry;
     let rpc = telemetry.rpc_url.as_deref().unwrap_or("starting");
@@ -1675,10 +1678,7 @@ fn help_rows(app: &App, theme: Theme) -> Vec<Row> {
             "jump to top / bottom (oldest / live in logs)",
         ),
         entry("Enter", "open picker, review transfer, or entry details"),
-        entry(
-            "Esc",
-            "close overlay, unfocus logs, go back, dismiss notice",
-        ),
+        entry("Esc", "close overlay, unfocus logs, back, dismiss"),
         Row::Text(Line::default()),
         section("Editing"),
         entry("← → / Home / End", "move cursor inside input fields"),
@@ -1688,20 +1688,17 @@ fn help_rows(app: &App, theme: Theme) -> Vec<Row> {
         entry("Ctrl+U", "clear current field"),
         Row::Text(Line::default()),
         section("Actions"),
-        entry("r", "open receive / account modal (address, checksum, RPC)"),
-        entry("c", "copy address, selected tx hash, or active send hash"),
-        entry("e", "copy explorer URL (detail or verified transfer)"),
-        entry("s", "send to counterparty (detail, wallet mode, safe rows)"),
-        entry("h", "open account history (works even while paused)"),
+        entry("r", "open receive modal (address, checksum, RPC)"),
+        entry("c", "copy address, tx hash, or active send hash"),
+        entry("e", "copy explorer URL (detail or verified send)"),
+        entry("s", "send to counterparty (detail, safe rows)"),
+        entry("h", "open account history (works while paused)"),
         entry("t", "view pending or recent transfer"),
         Row::Text(Line::default()),
         section("Panes & Node"),
         entry("l / Ctrl+L", "toggle bottom log drawer"),
         entry("L", "focus / unfocus log drawer scrolling"),
-        entry(
-            "? / F1",
-            "toggle this help (F1 works inside recipient field)",
-        ),
+        entry("? / F1", "toggle help (F1 works in recipient field)"),
         entry("q / Ctrl+C", "quit and stop the node"),
         Row::Text(Line::default()),
         Row::Hanging(
@@ -1726,6 +1723,15 @@ fn help_modal_rect(body: Rect) -> Rect {
         height,
     )
     .intersection(body)
+}
+
+/// Shared layout geometry and wrapped lines for [`Modal::Help`] so [`help_end`] and
+/// [`draw_modal`] always measure the exact same width and height.
+fn help_layout(rows: Vec<Row>, body: Rect) -> (Rect, Vec<Line<'static>>, usize) {
+    let rect = help_modal_rect(body);
+    let inner_w = rect.width.saturating_sub(4).max(1);
+    let inner_h = usize::from(rect.height.saturating_sub(2));
+    (rect, laid_out(rows, inner_w), inner_h)
 }
 
 /// Draws a centered rounded modal (`Receive` or `Help`) over `body`.
@@ -1765,10 +1771,7 @@ fn draw_modal(frame: &mut Frame<'_>, modal: Modal, body: Rect, theme: Theme) {
             frame.render_widget(content.block(block), rect);
         }
         Modal::Help { rows, scroll } => {
-            let rect = help_modal_rect(body);
-            let inner_w = rect.width.saturating_sub(4).max(1);
-            let inner_h = usize::from(rect.height.saturating_sub(2));
-            let laid = laid_out(rows, inner_w);
+            let (rect, laid, inner_h) = help_layout(rows, body);
             let total = laid.len();
             let max_scroll = total.saturating_sub(inner_h);
             let first = scroll.min(max_scroll);
@@ -2768,16 +2771,18 @@ fn hanging(text: &str, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// Renders a [`DetailLine::Field`] with `label_style` on the label and `value_style` on the
-/// value, breaking long values into [`HANGING_INDENT`] continuations at `width`.
+/// Renders a labelled field with `label_style` on the label (padded to `label_width`) and
+/// `value_style` on the value, breaking long values into [`HANGING_INDENT`] continuations at
+/// `width`.
 fn hanging_field(
     label: &'static str,
     value: &str,
+    label_width: usize,
     label_style: Style,
     value_style: Style,
     width: usize,
 ) -> Vec<Line<'static>> {
-    let prefix = format!("  {label:<11}  ");
+    let prefix = format!("  {label:<label_width$}  ");
     let prefix_cols = prefix.chars().count();
     if value.trim().is_empty() {
         return hanging(&format!("  {label}"), width)
@@ -2941,6 +2946,7 @@ fn detail(app: &App, first: usize, theme: Theme) -> Body {
                 Row::DetailField {
                     label,
                     value: value.clone(),
+                    label_width: 11,
                     label_style: theme.label(),
                     value_style,
                 }
@@ -3122,10 +3128,18 @@ fn keys(app: &App) -> Vec<KeyHint> {
             ],
             show_history,
         ),
-        Screen::Review => with_tail(
-            vec![KeyHint::new("y", "send"), KeyHint::new("n", "back")],
-            false,
-        ),
+        Screen::Review => {
+            let mut out = Vec::with_capacity(2);
+            if app
+                .review
+                .as_ref()
+                .is_some_and(|review| review.refused.is_none())
+            {
+                out.push(KeyHint::new("y", "send"));
+            }
+            out.push(KeyHint::new("n", "back"));
+            with_tail(out, false)
+        }
         Screen::Sending => {
             let mut out = vec![KeyHint::new("Enter", "back")];
             if let Some(sending) = &app.sending
@@ -4471,7 +4485,6 @@ mod tests {
         expected.extend(["  ↓ 5 more", "", hint, footer].map(str::to_owned));
         assert_eq!(shown(&app), expected);
 
-        // Moving to index 7 scrolls the viewport by 1 so the selected row stays visible.
         for _ in 0..7 {
             app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         }
@@ -4480,7 +4493,6 @@ mod tests {
         expected.extend(["  ↓ 4 more", "", hint, footer].map(str::to_owned));
         assert_eq!(shown(&app), expected);
 
-        // Moving to the end clamps at the last address and fills the viewport from index 4..12.
         for _ in 0..20 {
             app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         }
@@ -5551,7 +5563,6 @@ mod tests {
         let body = inner(Rect::new(0, 0, 120, 40), 0);
         assert_eq!(right_edge, body.right() - 1);
 
-        // Grow the widest form row beyond `from` while still leaving room for the 32-col cat.
         app.form.field = Field::To;
         app.form
             .to
@@ -5688,7 +5699,6 @@ mod tests {
         let marker = cell_of("▸ ");
         assert_eq!(marker.fg, theme::CAT_CREAM);
         assert_eq!(marker.bg, theme::CAT_OUTLINE);
-        // Right-aligned Age column: "7m" sits under the right edge of "Age".
         let end_col = |row: &str, needle: &str| {
             let start = row.find(needle).unwrap();
             row[..start].chars().count() + needle.chars().count()
@@ -5894,10 +5904,8 @@ mod tests {
         assert!(card_top.ends_with('╮'), "{card_top}");
         assert!(card_top.contains("chibi · sepolia"), "{card_top}");
         assert!(card_top.contains("● #11,941,326 · 2/12 snap"), "{card_top}");
-        // Must leave border dashes between left and right titles so they never collide.
         assert!(card_top.contains("──"), "{card_top}");
 
-        // Proving state shows amber ◐ and held/total counts.
         app.pinned(8, 14, false);
         let buffer = drawn(&app, &[], 80, 24);
         let card_top: String = row_from(&buffer, 2, 1).chars().take(76).collect();
@@ -5910,7 +5918,6 @@ mod tests {
             .expect("proving dot");
         assert_eq!(buffer[(dot_x, 1)].fg, theme::GOLD_WARN);
 
-        // Paused state shows amber ○ paused · 0/12 snap.
         app.health_at(11_941_326, 12, 0, now);
         let buffer = drawn(&app, &[], 80, 24);
         let card_top: String = row_from(&buffer, 2, 1).chars().take(76).collect();
@@ -5942,7 +5949,6 @@ mod tests {
         assert!(bottom.contains("◌ tx pending · t view"), "{bottom}");
         assert_eq!(inside_rows(&app, 80, 24).len(), baseline_rows);
 
-        // On Screen::Sending itself, the pending pill is hidden.
         app.screen = Screen::Sending;
         let buffer = drawn(&app, &[], 80, 24);
         let bottom: String = row_from(&buffer, 2, 22).chars().take(76).collect();
@@ -6042,7 +6048,6 @@ mod tests {
             .unwrap();
         assert!(buffer[(x, y)].modifier.contains(Modifier::DIM));
 
-        // Transient toast does not show the Esc dismiss hint.
         app.notice = Some(crate::tui::app::Notice::toast(
             crate::tui::app::NoticeKind::Success,
             "transfer confirmed",
@@ -6090,7 +6095,6 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("[3] ens      weihan.eth"), "{text}");
-        // Grouped checksum line is dim, modal border uses BRAND_ORANGE.
         let group_y = (0..24)
             .find(|&y| row_from(&buffer, 0, y).contains("0x3499 ddf9"))
             .unwrap();
@@ -6121,7 +6125,6 @@ mod tests {
         assert!(top.contains("Navigation"), "{top}");
         assert!(top.contains("lines 1–"), "{top}");
 
-        // Scroll to the bottom with G -> Node telemetry appears at the end.
         press(&mut app, KeyCode::Char('G'));
         assert_eq!(app.overlay, Overlay::Help { scroll: end });
         let bottom = inside(&app, &[], 80, 20);
@@ -6168,7 +6171,6 @@ mod tests {
                 .modifier
                 .contains(Modifier::DIM)
         );
-        // Focused drawer border uses BRAND_ORANGE.
         let border_y = (0..40)
             .find(|&y| row_from(&buffer, 0, y).contains("log · 11–20/30"))
             .unwrap();
@@ -6182,7 +6184,6 @@ mod tests {
     fn detail_footer_omits_s_on_bait_withdrawal_and_watch_mode() {
         let mut app = read(ready(), SENDER, five_entries());
         press(&mut app, KeyCode::Char('h'));
-        // Entry 0: normal transfer with counterparty -> shows c hash, e link, s send.
         press(&mut app, KeyCode::Enter);
         let normal = inside_rows(&app, 120, 30);
         assert_eq!(
@@ -6191,7 +6192,6 @@ mod tests {
         );
         press(&mut app, KeyCode::Esc);
 
-        // Entry 2: withdrawal -> no hash, no counterparty -> omits c, e, s.
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
@@ -6202,7 +6202,6 @@ mod tests {
         );
         press(&mut app, KeyCode::Esc);
 
-        // Entry 3: bait row -> has hash, warning=true -> shows c, e, omits s!
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
         let bait = inside_rows(&app, 120, 30);
@@ -6211,7 +6210,6 @@ mod tests {
             "Esc back · c hash · e link · h close · l logs · q quit"
         );
 
-        // Watch-only mode on Entry 0 -> omits s even with counterparty.
         let mut watch = read(watching(), WEIHAN, five_entries());
         press(&mut watch, KeyCode::Char('h'));
         press(&mut watch, KeyCode::Enter);
@@ -6292,5 +6290,99 @@ mod tests {
             pending_heads: 0,
         });
         assert_one_line("sending-verified-with-history", &sending_app);
+    }
+
+    #[test]
+    fn help_modal_never_clips_descriptions_and_matches_help_end_across_terminal_sizes() {
+        for (width, height) in [(80, 24), (120, 40), (200, 60), (40, 12)] {
+            let mut app = ready();
+            app.color_profile = ColorProfile::TrueColor;
+            (app.width, app.height) = (width, height);
+            app.telemetry.rpc_url = Some("http://127.0.0.1:8545".to_owned());
+            app.health_at(11_941_326, 12, 2, Instant::now());
+            app.overlay = Overlay::Help { scroll: 0 };
+
+            let theme = Theme::new(app.color_profile);
+            let pane = log_pane(app.log_drawer.is_open());
+            let area = inner(Rect::new(0, 0, width, height), pane);
+            let ([body, ..], _) = split(area, &keys(&app), None, pane, theme);
+            let rect = help_modal_rect(body);
+            let inner_w = rect.width.saturating_sub(4).max(1);
+            let inner_h = usize::from(rect.height.saturating_sub(2));
+            let laid = laid_out(help_rows(&app, theme), inner_w);
+            assert!(
+                laid.iter().all(|line| line.width() <= usize::from(inner_w)),
+                "help line wider than inner_w={inner_w} at {width}x{height}: {laid:#?}"
+            );
+            let end = help_end(&app);
+            assert_eq!(end, laid.len().saturating_sub(inner_h), "{width}x{height}");
+
+            let mut all_text = String::new();
+            for scroll in 0..=end {
+                app.overlay = Overlay::Help { scroll };
+                all_text.push_str(&sized(&app, &[], width, height));
+                all_text.push('\n');
+            }
+            if width >= 80 {
+                for expected in [
+                    "(address, checksum, RPC)",
+                    "(oldest / live in logs)",
+                    "(non-secret fields)",
+                    "quit and stop the node",
+                    "#11,941,326",
+                    "http://127.0.0.1:8545",
+                ] {
+                    assert!(
+                        all_text.contains(expected),
+                        "missing {expected:?} in Help at {width}x{height}:\n{all_text}"
+                    );
+                }
+            } else {
+                for expected in ["RPC)", "node", "#11,941,326", "http://127.0.0.1:8545"] {
+                    assert!(
+                        all_text.contains(expected),
+                        "missing wrapped {expected:?} in Help at {width}x{height}:\n{all_text}"
+                    );
+                }
+            }
+            app.overlay = Overlay::Help { scroll: end };
+            let bottom = sized(&app, &[], width, height);
+            assert!(
+                bottom.contains("http://127.0.0.1:8545"),
+                "help_end did not reach bottom telemetry at {width}x{height}:\n{bottom}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_footer_omits_y_send_when_refused_on_mainnet() {
+        let make = |refused| {
+            let mut app = ready();
+            app.screen = Screen::Review;
+            app.review = Some(Review {
+                draft: Draft {
+                    asset: Asset::Eth,
+                    to: WEIHAN,
+                    amount: U256::from(1_000_000_000_000_000u64),
+                },
+                name: None,
+                fee: Fee {
+                    gas_limit: 21_000,
+                    max_fee_per_gas: 2_750_000_000,
+                    max_priority_fee_per_gas: 1_000_000_000,
+                },
+                refused,
+            });
+            app
+        };
+
+        let allowed = inside_rows(&make(None), 120, 30);
+        assert_eq!(
+            allowed.last().unwrap(),
+            "y send · n back · l logs · ? help · q quit"
+        );
+
+        let refused = inside_rows(&make(Some(crate::tui::app::MAINNET_REFUSED)), 120, 30);
+        assert_eq!(refused.last().unwrap(), "n back · l logs · ? help · q quit");
     }
 }
