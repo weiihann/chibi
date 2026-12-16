@@ -7,6 +7,8 @@ use std::ops::Range;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
+use crate::style::ColorProfile;
+
 /// Canvas width in pixels, one per column.
 pub const WIDTH: usize = 22;
 
@@ -19,8 +21,8 @@ pub type Grid = [[u8; WIDTH]; HEIGHT];
 /// No pixel.
 const EMPTY: u8 = b'.';
 
-/// Each key's colour: outline, orange fur, light fur, pink, eye, eye shine, star, z, heart.
-const PALETTE: [(u8, Color); 9] = [
+/// Each key's colour: outline, orange fur, light fur, pink, eye, eye shine, star, z, heart, tear.
+const PALETTE: [(u8, Color); 10] = [
     (b'k', Color::Rgb(59, 42, 32)),
     (b'o', Color::Rgb(244, 162, 89)),
     (b'l', Color::Rgb(251, 211, 141)),
@@ -30,6 +32,7 @@ const PALETTE: [(u8, Color); 9] = [
     (b'*', Color::Rgb(255, 214, 64)),
     (b'z', Color::Rgb(150, 170, 220)),
     (b'h', Color::Rgb(255, 105, 135)),
+    (b't', Color::Rgb(116, 178, 232)),
 ];
 
 /// The cat's ears and brow, above its eyes.
@@ -55,10 +58,12 @@ const EYES_CLOSED: [&str; 2] = ["kooooooooooooook", "kookkoooooookkok"];
 const EYES_HALF: [&str; 2] = ["kooooooooooooook", "kooeeooooooeeook"];
 const EYES_HAPPY: [&str; 2] = ["kookkoooooookkok", "kokooooooooookok"];
 const EYES_WIDE: [&str; 2] = ["koeeeooooooeeeok", "koewwooooooewwok"];
+const EYES_SAD: [&str; 2] = ["kookeooooooekook", "kooetooooooteook"];
 
 const Z: [&str; 4] = ["zzzz", "..z.", ".z..", "zzzz"];
 const STAR: [&str; 3] = [".*.", "***", ".*."];
 const HEART: [&str; 3] = ["h.h", "hhh", ".h."];
+const TEAR: [&str; 3] = [".t.", "twt", "ttt"];
 
 /// What the cat is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +78,8 @@ pub enum Pose {
     Drowsy,
     /// Bouncing at a verified successful receipt, a heart rising.
     Happy,
+    /// Drooping at a verified failed receipt, a tear falling.
+    Sad,
 }
 
 /// Frame `n` of `pose`, one frame per 250 ms.
@@ -101,6 +108,10 @@ pub fn frame(pose: Pose, n: u32) -> Grid {
         Pose::Happy => {
             cat(&mut grid, EYES_HAPPY, 3, nth([3, 1, 3, 1, 3, 3], n));
             stamp(&mut grid, &HEART, 19, nth([4, 2, 0, 4, 2, 0], n));
+        }
+        Pose::Sad => {
+            cat(&mut grid, EYES_SAD, 3, nth([3, 4, 4, 4], n));
+            stamp(&mut grid, &TEAR, 19, nth([4, 6, 8, 10], n));
         }
     }
     grid
@@ -212,21 +223,22 @@ fn colour(key: u8) -> Option<Color> {
 
 /// Whether the terminal draws 24-bit colour and colour is wanted: `COLORTERM` is
 /// `truecolor` or `24bit` and `NO_COLOR` is unset.
+#[allow(dead_code, reason = "delegates to ColorProfile::detect_tui")]
 pub fn supported(env: impl Fn(&str) -> Option<OsString>) -> bool {
-    env("COLORTERM").is_some_and(|colorterm| colorterm == "truecolor" || colorterm == "24bit")
-        && env("NO_COLOR").is_none()
+    ColorProfile::detect_tui(env).supports_pixel_cats()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const POSES: [Pose; 5] = [
+    const POSES: [Pose; 6] = [
         Pose::Dozing,
         Pose::Excited,
         Pose::Idle,
         Pose::Drowsy,
         Pose::Happy,
+        Pose::Sad,
     ];
 
     const OUTLINE: Color = Color::Rgb(59, 42, 32);
@@ -248,6 +260,7 @@ mod tests {
                 Pose::Excited => 2 * 5,
                 Pose::Idle | Pose::Drowsy => 0,
                 Pose::Happy => 6,
+                Pose::Sad => 7,
             };
             for n in 0..16 {
                 let grid = frame(pose, n);
@@ -345,6 +358,25 @@ mod tests {
             .collect();
         assert_eq!(happy, [(3, 4), (1, 2), (3, 0), (1, 4), (3, 2), (3, 0)]);
         assert_eq!(row(&frame(Pose::Happy, 0), 8, 3, 16), "kookkoooooookkok");
+    }
+
+    #[test]
+    fn the_sad_cat_droops_and_sheds_a_falling_tear() {
+        let sad: Vec<(usize, usize)> = (0..4)
+            .map(|n| {
+                let grid = frame(Pose::Sad, n);
+                let top = (0..HEIGHT).find(|&y| grid[y][5] == b'k').unwrap();
+                let tear = (0..HEIGHT).find(|&y| grid[y][20] == b't').unwrap();
+                assert_eq!(row(&grid, top + 5, 3, 16), "kookeooooooekook", "frame {n}");
+                assert_eq!(row(&grid, top + 6, 3, 16), "kooetooooooteook", "frame {n}");
+                assert_eq!(row(&grid, tear, 19, 3), ".t.", "frame {n}");
+                assert_eq!(row(&grid, tear + 1, 19, 3), "twt", "frame {n}");
+                assert_eq!(row(&grid, tear + 2, 19, 3), "ttt", "frame {n}");
+                (top, tear)
+            })
+            .collect();
+        assert_eq!(sad, [(3, 4), (4, 6), (4, 8), (4, 10)]);
+        assert_eq!(colour(b't'), Some(Color::Rgb(116, 178, 232)));
     }
 
     #[test]

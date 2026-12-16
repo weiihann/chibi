@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod cat;
+pub mod theme;
 pub mod transfer;
 pub mod view;
 pub mod wallet;
@@ -37,6 +38,7 @@ use crate::activity::{NO_HISTORY, Owner, Reader, coverage_line, entries, unix_no
 use crate::config::process_env;
 use crate::names::printable;
 use crate::run::{self, STARTING, Served};
+use crate::style::ColorProfile;
 
 /// Log lines kept for the log pane.
 const LOG_LINES: usize = 1_000;
@@ -280,7 +282,7 @@ pub fn run(
 ) -> eyre::Result<()> {
     let spec = node_config.network.spec();
     let mut app = App::new(node_config.network, spec.chain_id(), spec.tokens, logs_open);
-    app.pixel_cats = cat::supported(process_env);
+    app.color_profile = ColorProfile::detect_tui(process_env);
     app.watch_list(&node_config.watch.addresses);
     app.history = node_config.watch.history.then(HistoryPane::default);
     let data_dir = node_config.data_dir.clone();

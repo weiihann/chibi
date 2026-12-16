@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use alloy_primitives::U256;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
 
@@ -16,6 +16,7 @@ use super::app::{
     Screen, SendState, show,
 };
 use super::cat::{self, Pose};
+use super::theme::Theme;
 use super::transfer::{Asset, Fee};
 use crate::activity::{self, AMOUNT_COLUMNS, Cells, DetailLine, format_units};
 
@@ -35,7 +36,7 @@ const CARD_MAX_WIDTH: u16 = 120;
 const CARD_MAX_HEIGHT: u16 = 36;
 
 /// The largest pixel cat scale.
-const MAX_CAT_SCALE: usize = 3;
+const MAX_CAT_SCALE: usize = 2;
 
 /// The widest ASCII cat frame, so a centered ASCII cat holds still as it animates.
 const ASCII_CAT_COLUMNS: u16 = 13;
@@ -90,6 +91,7 @@ const SAD: [&str; 4] = ["  /\\_/\\", " ( ;.; )", "  > ^ <", " (\")_(\")"];
 /// new recovery phrase on Backup, gone with the next view sent.
 #[derive(Clone, Debug)]
 pub struct View {
+    theme: Theme,
     header: Line<'static>,
     body: Body,
     /// The keys the footer names, packed into rows when drawn.
@@ -107,8 +109,8 @@ enum Body {
     /// A cat with a few lines under it, centered in the body: Waiting, Excited, Paused, and
     /// Sending once the receipt is verified.
     Scene { cat: Cat, lines: Vec<Line<'static>> },
-    /// Rows from the top left: setup, unlock, the form, review, and Sending until the
-    /// receipt is verified.
+    /// Rows from the top left: setup, unlock, the form, and Sending until the receipt is
+    /// verified.
     Page {
         rows: Vec<Row>,
         /// The idle cat's frame, drawn right of the form where it fits.
@@ -117,6 +119,11 @@ enum Body {
         picker: Option<Popup>,
         /// The account's newest activities, under the rows where they fit.
         recent: Option<Recent>,
+    },
+    /// The transfer confirmation box: Review.
+    Review {
+        title: &'static str,
+        lines: Vec<Line<'static>>,
     },
     /// The watched addresses, scrolled by address, drawn as a page: Watching.
     Watch {
@@ -151,16 +158,13 @@ impl Recent {
     /// A blank line, the heading and as many whole table rows as fit in `room` rows of a
     /// body `width` columns wide; none unless the heading, the table's heading and one row
     /// fit.
-    fn fitted(self, width: u16, room: usize) -> Vec<Line<'static>> {
+    fn fitted(self, width: u16, room: usize, theme: Theme) -> Vec<Line<'static>> {
         let heading = Paragraph::new(vec![self.heading.clone()])
             .wrap(Wrap { trim: false })
             .line_count(width);
         let body = match &self.table {
-            Some(table) => table.lines(usize::from(width)),
-            None => vec![Line::styled(
-                "  no activity recorded yet",
-                Style::default().add_modifier(Modifier::DIM),
-            )],
+            Some(table) => table.lines(usize::from(width), theme),
+            None => vec![Line::styled("  no activity recorded yet", theme.muted())],
         };
         let fits = room.saturating_sub(1 + heading);
         if fits < body.len().min(2) {
@@ -210,6 +214,13 @@ impl Column {
         }
     }
 
+    const fn right_aligned(self) -> bool {
+        match self {
+            Self::Block | Self::Age | Self::Amount | Self::Fee => true,
+            Self::Tx | Self::From | Self::To => false,
+        }
+    }
+
     fn cell(self, cells: &Cells) -> &str {
         match self {
             Self::Tx => &cells.tx,
@@ -231,7 +242,7 @@ const COLUMN_GAP: &str = "  ";
 struct Table {
     /// Each entry's cells, and whether it holds a zero transfer it did not send.
     rows: Vec<(Cells, bool)>,
-    /// The row marked `>` in the gutter; `None` in a table nothing is chosen from.
+    /// The row marked `▸` in the gutter; `None` in a table nothing is chosen from.
     selected: Option<usize>,
 }
 
@@ -248,7 +259,7 @@ impl Table {
 
     /// The dim heading line, then one line per row, for a body `width` columns wide. Whole
     /// columns drop in [`Column::DROPPED`] order until the rest fit; then Amount is cut.
-    fn lines(&self, width: usize) -> Vec<Line<'static>> {
+    fn lines(&self, width: usize, theme: Theme) -> Vec<Line<'static>> {
         let mut columns: Vec<(Column, usize)> = Column::ALL
             .into_iter()
             .map(|column| {
@@ -281,33 +292,46 @@ impl Table {
                 *room = room.saturating_sub(excess).max(1);
             }
         }
-        let dim = Style::default().add_modifier(Modifier::DIM);
-        let warning = Style::default().fg(Color::Red);
-        let line = |gutter: &'static str, cells: Option<&Cells>, flagged: bool| {
-            let mut spans = vec![Span::raw(gutter)];
+        let line = |gutter: &'static str, cells: Option<&Cells>, flagged: bool, chosen: bool| {
+            let base = if chosen {
+                theme.selected_row()
+            } else {
+                Style::new()
+            };
+            let mut spans = vec![Span::styled(gutter, base)];
             for (at, &(column, room)) in columns.iter().enumerate() {
                 if at > 0 {
-                    spans.push(Span::raw(COLUMN_GAP));
+                    spans.push(Span::styled(COLUMN_GAP, base));
                 }
                 let text = cells.map_or(column.heading(), |cells| column.cell(cells));
-                let shown = fit(text, room, at + 1 < columns.len());
-                spans.push(if flagged && column == Column::Amount {
-                    Span::styled(shown, warning)
-                } else {
-                    Span::raw(shown)
+                let shown = fit(
+                    text,
+                    room,
+                    column.right_aligned(),
+                    chosen || at + 1 < columns.len(),
+                );
+                let accent = cells.and_then(|_| {
+                    if (flagged && column == Column::Amount) || text.starts_with('⚠') {
+                        Some(theme.danger())
+                    } else if column == Column::Amount && text.starts_with('+') {
+                        Some(theme.inflow())
+                    } else if column == Column::Amount && text.starts_with('-') {
+                        Some(theme.outflow())
+                    } else {
+                        None
+                    }
                 });
+                let style = accent.map_or(base, |accent| base.patch(accent));
+                spans.push(Span::styled(shown, style));
             }
             cut_line(spans, width)
         };
         let mut lines = Vec::with_capacity(self.rows.len() + 1);
-        lines.push(line("  ", None, false).style(dim));
+        lines.push(line("  ", None, false, false).style(theme.muted()));
         for (at, (cells, flagged)) in self.rows.iter().enumerate() {
-            let gutter = if self.selected == Some(at) {
-                "> "
-            } else {
-                "  "
-            };
-            lines.push(line(gutter, Some(cells), *flagged));
+            let chosen = self.selected == Some(at);
+            let gutter = if chosen { "▸ " } else { "  " };
+            lines.push(line(gutter, Some(cells), *flagged, chosen));
         }
         lines
     }
@@ -335,15 +359,22 @@ fn cut_line(spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
     Line::from(cut)
 }
 
-/// `text` in `width` columns: cut with `…` when wider, padded with spaces when `pad`.
-fn fit(text: &str, width: usize, pad: bool) -> String {
+/// `text` in `width` columns: cut with `…` when wider, right-aligned when `right`, and
+/// padded with spaces when `pad`.
+fn fit(text: &str, width: usize, right: bool, pad: bool) -> String {
     let columns = text.chars().count();
     if columns > width {
         let mut cut: String = text.chars().take(width.saturating_sub(1)).collect();
         cut.push('…');
         return cut;
     }
-    if pad {
+    if right {
+        if text.is_empty() && !pad {
+            String::new()
+        } else {
+            format!("{}{text}", " ".repeat(width - columns))
+        }
+    } else if pad {
         format!("{text}{}", " ".repeat(width - columns))
     } else {
         text.to_owned()
@@ -436,8 +467,8 @@ impl WatchList {
 
     /// The page rows for a body `height` rows tall: a dim `↑ N more` (else a blank row), the
     /// addresses shown, a dim `↓ N more` when some below are hidden, then `after`.
-    fn rows(mut self, height: u16) -> Vec<Row> {
-        let dim = Style::default().add_modifier(Modifier::DIM);
+    fn rows(mut self, height: u16, theme: Theme) -> Vec<Row> {
+        let dim = theme.muted();
         let (first, len) = (self.first, self.addresses.len());
         let (end, down, top, after) = self.shown(height);
         let mut rows = Vec::new();
@@ -471,6 +502,14 @@ enum Row {
     Text(Line<'static>),
     /// A line in a style, wrapped at spaces, each continuation [`HANGING_INDENT`] in.
     Hanging(String, Style),
+    /// A labelled detail row rendered directly from [`DetailLine::Field`] with distinct label
+    /// and value styles and hanging continuations.
+    DetailField {
+        label: &'static str,
+        value: String,
+        label_style: Style,
+        value_style: Style,
+    },
     /// A form row: its label, then its values [`VALUE_GAP`] apart, each kept whole. A value
     /// that does not fit on the line starts the next one, under the first value.
     Form {
@@ -490,6 +529,20 @@ impl Row {
                         .into_iter()
                         .map(|line| line.style(style)),
                 );
+            }
+            Self::DetailField {
+                label,
+                value,
+                label_style,
+                value_style,
+            } => {
+                return lines.extend(hanging_field(
+                    label,
+                    &value,
+                    label_style,
+                    value_style,
+                    width,
+                ));
             }
             Self::Form { label, values } => (label, values),
         };
@@ -532,9 +585,11 @@ struct Popup {
 impl View {
     /// The screen for `app` at `now`, with `logs` in the log pane when it is open.
     pub fn new(app: &App, logs: Vec<String>, now: Instant) -> Self {
+        let theme = Theme::new(app.color_profile);
         Self {
-            header: header_line(app),
-            body: body(app, now),
+            theme,
+            header: header_line(app, theme),
+            body: body(app, now, theme),
             keys: keys(app),
             history_key: app.history_key() && !app.history_shown(),
             notice: app.notice.clone(),
@@ -562,11 +617,12 @@ fn card(area: Rect, pane: u16) -> Option<Rect> {
 /// Draws the whole screen: in a card titled with the header when the terminal has room for
 /// one, else borderless under a header row.
 pub fn draw(frame: &mut Frame<'_>, view: View) {
+    let theme = view.theme;
     let pane = log_pane(view.logs.is_some());
     let screen = frame.area();
     if let Some(card) = card(screen, pane) {
         frame.render_widget(Clear, card);
-        frame.render_widget(card_block(view.header), card);
+        frame.render_widget(card_block(view.header, theme), card);
     } else {
         frame.render_widget(
             Paragraph::new(view.header),
@@ -577,9 +633,9 @@ pub fn draw(frame: &mut Frame<'_>, view: View) {
         );
     }
     let area = inner(screen, pane);
-    let notice = view.notice.map(notice_paragraph);
+    let notice = view.notice.map(|text| notice_paragraph(text, theme));
     let keys = with_history(view.keys, view.history_key);
-    let (mut areas, mut footer) = split(area, &keys, notice.as_ref(), pane);
+    let (mut areas, mut footer) = split(area, &keys, notice.as_ref(), pane, theme);
     match view.body {
         Body::Scene { cat, lines } => scene(frame, cat, lines, areas[0]),
         Body::Page {
@@ -587,7 +643,8 @@ pub fn draw(frame: &mut Frame<'_>, view: View) {
             side,
             picker,
             recent,
-        } => page(frame, rows, side, picker, recent, areas[0]),
+        } => page(frame, rows, side, picker, recent, areas[0], theme),
+        Body::Review { title, lines } => review_page(frame, title, lines, areas[0], theme),
         Body::Watch {
             addresses,
             first,
@@ -598,12 +655,12 @@ pub fn draw(frame: &mut Frame<'_>, view: View) {
             let list = WatchList::new(addresses, first, after, area.width);
             if list.scrolls(areas[0].height) {
                 let keys = with_history(WATCH_SCROLL_KEYS, view.history_key);
-                (areas, footer) = split(area, &keys, notice.as_ref(), pane);
+                (areas, footer) = split(area, &keys, notice.as_ref(), pane, theme);
             }
-            let rows = list.rows(areas[0].height);
-            page(frame, rows, side, None, recent, areas[0]);
+            let rows = list.rows(areas[0].height, theme);
+            page(frame, rows, side, None, recent, areas[0], theme);
         }
-        Body::History { head, table } => history_page(frame, head, &table, areas[0]),
+        Body::History { head, table } => history_page(frame, head, &table, areas[0], theme),
         Body::Detail { rows, first } => detail_page(frame, rows, first, areas[0]),
     }
     let [_, notice_area, footer_area, log_area] = areas;
@@ -620,7 +677,12 @@ pub fn draw(frame: &mut Frame<'_>, view: View) {
                     .map(|line| Line::raw(line.as_str()))
                     .collect::<Vec<_>>(),
             )
-            .block(Block::default().borders(Borders::TOP).title(" log ")),
+            .block(
+                Block::default()
+                    .borders(Borders::TOP)
+                    .border_style(theme.border())
+                    .title(Span::styled(" log ", theme.muted())),
+            ),
             log_area,
         );
     }
@@ -632,9 +694,10 @@ const fn log_pane(open: bool) -> u16 {
 }
 
 /// The card's border, titled with `header`.
-fn card_block(header: Line<'static>) -> Block<'static> {
+fn card_block(header: Line<'static>, theme: Theme) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
+        .border_style(theme.border())
         .title(header)
         .padding(Padding::horizontal(1))
 }
@@ -643,7 +706,10 @@ fn card_block(header: Line<'static>) -> Block<'static> {
 /// there is room for one, else under the header row.
 fn inner(screen: Rect, pane: u16) -> Rect {
     if let Some(card) = card(screen, pane) {
-        return card_block(Line::default()).inner(card);
+        return Block::bordered()
+            .border_type(BorderType::Rounded)
+            .padding(Padding::horizontal(1))
+            .inner(card);
     }
     let header = screen.height.min(1);
     Rect {
@@ -653,10 +719,9 @@ fn inner(screen: Rect, pane: u16) -> Rect {
     }
 }
 
-/// The notice `text`, in yellow and wrapped.
-fn notice_paragraph(text: String) -> Paragraph<'static> {
-    Paragraph::new(Line::styled(text, Style::default().fg(Color::Yellow)))
-        .wrap(Wrap { trim: false })
+/// The notice `text`, in the warning style and wrapped.
+fn notice_paragraph(text: String, theme: Theme) -> Paragraph<'static> {
+    Paragraph::new(Line::styled(text, theme.warning())).wrap(Wrap { trim: false })
 }
 
 /// The body, notice, footer, and log pane areas of `area`, top to bottom, for `notice`, a
@@ -666,8 +731,9 @@ fn split(
     keys: &[&'static str],
     notice: Option<&Paragraph<'_>>,
     pane: u16,
+    theme: Theme,
 ) -> ([Rect; 4], Paragraph<'static>) {
-    let footer = Paragraph::new(footer_lines(keys, area.width)).wrap(Wrap { trim: false });
+    let footer = Paragraph::new(footer_lines(keys, area.width, theme)).wrap(Wrap { trim: false });
     let footer_rows = u16::try_from(footer.line_count(area.width))
         .unwrap_or(u16::MAX)
         .max(1);
@@ -748,6 +814,7 @@ fn page(
     picker: Option<Popup>,
     recent: Option<Recent>,
     body: Rect,
+    theme: Theme,
 ) {
     let mut lines = Vec::with_capacity(rows.len());
     let mut above = 0;
@@ -766,7 +833,7 @@ fn page(
             .y
             .saturating_add(u16::try_from(above).unwrap_or(u16::MAX));
         let room = body.bottom().saturating_sub(top).saturating_sub(2);
-        let lines = popup.lines(usize::from(room));
+        let lines = popup.lines(usize::from(room), theme);
         (popup_area(popup.widest(), lines.len(), top, body), lines)
     });
     let page = Paragraph::new(lines).wrap(Wrap { trim: false });
@@ -776,7 +843,7 @@ fn page(
             .unwrap_or(u16::MAX)
             .max(cat_rows);
         let room = body.height.saturating_sub(top);
-        let lines = recent.fitted(body.width, usize::from(room));
+        let lines = recent.fitted(body.width, usize::from(room), theme);
         let rect = Rect::new(body.x, body.y.saturating_add(top), body.width, room);
         (rect.intersection(body), lines)
     });
@@ -792,17 +859,58 @@ fn page(
         frame.render_widget(
             Paragraph::new(lines).block(
                 Block::bordered()
-                    .title(PICKER_TITLE)
-                    .title_bottom(PICKER_KEYS),
+                    .border_type(BorderType::Rounded)
+                    .border_style(theme.border_focus())
+                    .title(Span::styled(PICKER_TITLE, theme.label_focused()))
+                    .title_bottom(Span::styled(PICKER_KEYS, theme.muted())),
             ),
             rect,
         );
     }
 }
 
-/// Draws `head` from the top left of `body`, then the table's heading and as many of its rows
-/// as fit, starting low enough that the selected row shows.
-fn history_page(frame: &mut Frame<'_>, head: Vec<Row>, table: &Table, body: Rect) {
+/// Draws the transfer review inside a rounded confirmation frame when `body` fits one.
+fn review_page(
+    frame: &mut Frame<'_>,
+    title: &'static str,
+    lines: Vec<Line<'static>>,
+    body: Rect,
+    theme: Theme,
+) {
+    if body.width < 10 || body.height < 5 {
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
+        return;
+    }
+    let widest = lines
+        .iter()
+        .map(Line::width)
+        .max()
+        .unwrap_or(0)
+        .max(title.chars().count());
+    let box_width = u16::try_from(widest + 4)
+        .unwrap_or(u16::MAX)
+        .min(body.width);
+    let inner_width = box_width.saturating_sub(4).max(1);
+    let content = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let content_rows = u16::try_from(content.line_count(inner_width)).unwrap_or(u16::MAX);
+    let box_height = content_rows.saturating_add(2).min(body.height);
+    let top = if body.height > box_height {
+        body.y + 1
+    } else {
+        body.y
+    };
+    let rect = Rect::new(body.x, top, box_width, box_height).intersection(body);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_focus())
+        .title(Span::styled(title, theme.label_focused()))
+        .padding(Padding::horizontal(1));
+    frame.render_widget(content.block(block), rect);
+}
+
+/// Draws `head` from the top left of `body`, then the table's heading, a subtle horizontal
+/// rule, and as many of its rows as fit, starting low enough that the selected row shows.
+fn history_page(frame: &mut Frame<'_>, head: Vec<Row>, table: &Table, body: Rect, theme: Theme) {
     let mut lines = Vec::new();
     for row in head {
         row.lay_out(usize::from(body.width), &mut lines);
@@ -810,9 +918,25 @@ fn history_page(frame: &mut Frame<'_>, head: Vec<Row>, table: &Table, body: Rect
     let used = Paragraph::new(lines.clone())
         .wrap(Wrap { trim: false })
         .line_count(body.width);
-    let mut table_lines = table.lines(usize::from(body.width)).into_iter();
-    lines.extend(table_lines.next());
-    let room = usize::from(body.height).saturating_sub(used + 1).max(1);
+    let mut table_lines = table.lines(usize::from(body.width), theme).into_iter();
+    let show_rule = usize::from(body.height) >= used + 3;
+    if let Some(heading) = table_lines.next() {
+        let rule_width = heading
+            .width()
+            .saturating_sub(2)
+            .min(usize::from(body.width).saturating_sub(2));
+        lines.push(heading);
+        if show_rule {
+            lines.push(if rule_width > 0 {
+                Line::styled(format!("  {}", "─".repeat(rule_width)), theme.border())
+            } else {
+                Line::styled("─".repeat(usize::from(body.width)), theme.border())
+            });
+        }
+    }
+    let room = usize::from(body.height)
+        .saturating_sub(used + 1 + usize::from(show_rule))
+        .max(1);
     let first = table
         .selected
         .map_or(0, |selected| (selected + 1).saturating_sub(room));
@@ -851,20 +975,21 @@ pub fn detail_end(app: &App) -> usize {
     let HistoryMode::Detail { first } = app.history_mode() else {
         return 0;
     };
-    let Body::Detail { rows, .. } = detail(app, first) else {
+    let theme = Theme::new(app.color_profile);
+    let Body::Detail { rows, .. } = detail(app, first, theme) else {
         return 0;
     };
     let pane = log_pane(app.logs);
-    let notice = app.notice.clone().map(notice_paragraph);
+    let notice = app.notice.clone().map(|text| notice_paragraph(text, theme));
     let keys = with_history(keys(app), app.history_key() && !app.history_shown());
     let area = inner(Rect::new(0, 0, app.width, app.height), pane);
-    let ([body, ..], _) = split(area, &keys, notice.as_ref(), pane);
+    let ([body, ..], _) = split(area, &keys, notice.as_ref(), pane, theme);
     detail_last(laid_out(rows, body.width).len(), body)
 }
 
-/// The side cat cropped to its pixels and where it goes in `body`: two columns right of the
-/// widest of `lines` and level with the first, when `body` is at least [`SIDE_CAT_COLUMNS`]
-/// wide, at the scale [`side_cat_size`] picks.
+/// The side cat cropped to its pixels and anchored to the right edge of `body` whenever
+/// `widest + 2 + width <= body.width` and `body` is at least [`SIDE_CAT_COLUMNS`] wide, so
+/// typing in the form does not shift the cat horizontally.
 fn side_cat(
     lines: &[Line<'_>],
     grid: &cat::Grid,
@@ -873,12 +998,14 @@ fn side_cat(
     if body.width < SIDE_CAT_COLUMNS {
         return None;
     }
-    let x = u16::try_from(lines.iter().map(Line::width).max().unwrap_or(0) + 2).ok()?;
+    let widest = u16::try_from(lines.iter().map(Line::width).max().unwrap_or(0)).ok()?;
+    let available = body.width.checked_sub(widest.checked_add(2)?)?;
     let room = body.height.saturating_sub(1);
     let bounds = cat::Bounds::of(grid)?;
-    let (scale, width, height) = side_cat_size(&bounds, body.width.checked_sub(x)?, room)?;
+    let (scale, width, height) = side_cat_size(&bounds, available, room)?;
+    let x = body.right().saturating_sub(width);
     Some((
-        Rect::new(body.x + x, body.y + 1, width, height.min(room)),
+        Rect::new(x, body.y + 1, width, height.min(room)),
         cat::cropped(grid, &bounds, scale),
     ))
 }
@@ -907,9 +1034,9 @@ fn popup_area(widest: usize, height: usize, top: u16, body: Rect) -> Rect {
     Rect::new(body.x.saturating_add(2), top, width, height).intersection(body)
 }
 
-fn header_line(app: &App) -> Line<'static> {
+fn header_line(app: &App, theme: Theme) -> Line<'static> {
     let mut spans = vec![
-        Span::styled("chibi", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled("chibi", theme.brand()),
         Span::raw(format!(" · {}", app.network)),
     ];
     if app.watch_only() {
@@ -958,7 +1085,7 @@ fn rows(rows: Vec<Row>) -> Body {
 
 /// The newest entries of the account in view, once a read for it has finished, headed by the
 /// account itself when several addresses are watched.
-fn recent(app: &App) -> Option<Recent> {
+fn recent(app: &App, theme: Theme) -> Option<Recent> {
     let account = app.history_account()?;
     let (read, history) = app.history.as_ref()?.read.as_ref()?;
     if *read != account {
@@ -970,26 +1097,26 @@ fn recent(app: &App) -> Option<Recent> {
         "  recent activity".to_owned()
     };
     Some(Recent {
-        heading: Line::styled(heading, Style::default().add_modifier(Modifier::DIM)),
+        heading: Line::styled(heading, theme.muted()),
         table: (!history.entries.is_empty()).then(|| Table::new(&history.entries, None)),
     })
 }
 
-fn body(app: &App, now: Instant) -> Body {
+fn body(app: &App, now: Instant, theme: Theme) -> Body {
     match app.history_mode() {
         HistoryMode::Closed => {}
-        HistoryMode::List => return history(app),
-        HistoryMode::Detail { first } => return detail(app, first),
+        HistoryMode::List => return history(app, theme),
+        HistoryMode::Detail { first } => return detail(app, first, theme),
     }
     match app.screen {
-        Screen::Menu => plain(|lines| menu(app, lines)),
-        Screen::Backup => plain(|lines| backup(app, lines)),
-        Screen::Confirm => plain(|lines| confirm(app, lines)),
-        Screen::Import => plain(|lines| import(app, lines)),
-        Screen::Existing => plain(|lines| existing(app, lines)),
-        Screen::Password => plain(|lines| new_password(app, lines)),
-        Screen::WatchAddress => plain(|lines| watch_address(app, lines)),
-        Screen::Unlock => plain(|lines| unlock(app, lines)),
+        Screen::Menu => plain(|lines| menu(app, lines, theme)),
+        Screen::Backup => plain(|lines| backup(app, lines, theme)),
+        Screen::Confirm => plain(|lines| confirm(app, lines, theme)),
+        Screen::Import => plain(|lines| import(app, lines, theme)),
+        Screen::Existing => plain(|lines| existing(app, lines, theme)),
+        Screen::Password => plain(|lines| new_password(app, lines, theme)),
+        Screen::WatchAddress => plain(|lines| watch_address(app, lines, theme)),
+        Screen::Unlock => plain(|lines| unlock(app, lines, theme)),
         Screen::Waiting => Body::Scene {
             cat: cat(app, now, pick(&DOZING, app.frame)),
             lines: vec![Line::raw(format!(
@@ -1002,66 +1129,78 @@ fn body(app: &App, now: Instant) -> Body {
         Screen::Excited => Body::Scene {
             cat: cat(app, now, pick(&EXCITED, app.frame)),
             lines: vec![
-                Line::raw("found a state peer!"),
-                Line::raw("anchoring at a verified head..."),
+                Line::styled("found a state peer!", theme.verified()),
+                Line::styled("anchoring at a verified head...", theme.muted()),
             ],
         },
         Screen::Paused => Body::Scene {
             cat: cat(app, now, pick(&SLEEPY, app.frame)),
             lines: vec![
-                Line::raw(PAUSED),
-                Line::raw(if app.watch_only() {
-                    "nothing can be proven until one connects"
-                } else {
-                    "nothing can be proven or sent until one connects; your form is kept"
-                }),
+                Line::styled(PAUSED, theme.warning()),
+                Line::styled(
+                    if app.watch_only() {
+                        "nothing can be proven until one connects"
+                    } else {
+                        "nothing can be proven or sent until one connects; your form is kept"
+                    },
+                    theme.muted(),
+                ),
             ],
         },
         Screen::Ready => {
             let mut rows = vec![Row::Text(Line::default())];
-            let token_row = form(app, &mut rows);
-            let picker = picker_popup(app, token_row);
+            let token_row = form(app, &mut rows, theme);
+            let picker = picker_popup(app, token_row, theme);
             let side =
                 (app.cat() == Some(Pose::Idle) && picker.is_none()).then(|| app.cat_frame(now));
             Body::Page {
                 rows,
                 side,
                 picker,
-                recent: recent(app),
+                recent: recent(app, theme),
             }
         }
         Screen::Watching => {
             let mut after = Vec::new();
             if app.tokens_unproven {
-                let dim = Style::default().add_modifier(Modifier::DIM);
                 after.push(Row::Text(Line::default()));
-                after.push(Row::Text(Line::styled(format!("  {TOKENS_UNPROVEN}"), dim)));
+                after.push(Row::Text(Line::styled(
+                    format!("  {TOKENS_UNPROVEN}"),
+                    theme.muted(),
+                )));
             }
             Body::Watch {
                 addresses: watched(app),
                 first: app.watch_first,
                 after,
                 side: (app.cat() == Some(Pose::Idle)).then(|| app.cat_frame(now)),
-                recent: recent(app),
+                recent: recent(app, theme),
             }
         }
-        Screen::Review => plain(|lines| review(app, lines)),
-        Screen::Sending => sending(app, now),
+        Screen::Review => review(app, theme),
+        Screen::Sending => sending(app, now, theme),
     }
 }
 
-fn menu(app: &App, lines: &mut Vec<Line<'static>>) {
+fn menu(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
     lines.push(Line::raw("no keystore yet: set up the wallet to send from"));
     lines.push(Line::default());
     for choice in Choice::ALL {
-        let marker = if app.setup.choice == choice { ">" } else { " " };
-        lines.push(Line::raw(format!("{marker} {}", choice.label())));
+        let selected = app.setup.choice == choice;
+        if selected {
+            lines.push(Line::styled(
+                format!("▸ {}", choice.label()),
+                theme.selected_row(),
+            ));
+        } else {
+            lines.push(Line::raw(format!("  {}", choice.label())));
+        }
     }
-    setup_error(app, lines);
+    setup_error(app, lines, theme);
 }
 
 /// The new phrase in three numbered columns, read down.
-fn backup(app: &App, lines: &mut Vec<Line<'static>>) {
+fn backup(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
     lines.push(Line::raw("your new recovery phrase:"));
     lines.push(Line::default());
     let words: Vec<&str> = app
@@ -1079,13 +1218,10 @@ fn backup(app: &App, lines: &mut Vec<Line<'static>>) {
         lines.push(Line::raw(line));
     }
     lines.push(Line::default());
-    lines.push(Line::styled(
-        BACKUP_WARNING,
-        Style::default().fg(Color::Yellow),
-    ));
+    lines.push(Line::styled(BACKUP_WARNING, theme.warning()));
 }
 
-fn confirm(app: &App, lines: &mut Vec<Line<'static>>) {
+fn confirm(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
     let [first, second] = app.setup.asked;
     lines.push(Line::raw(format!(
         "confirm your recovery phrase: enter words {} and {}",
@@ -1093,61 +1229,84 @@ fn confirm(app: &App, lines: &mut Vec<Line<'static>>) {
         second + 1
     )));
     lines.push(Line::default());
-    lines.push(Line::raw(format!(
-        "word {}  {}",
-        app.setup.asked[app.setup.asking] + 1,
-        mask(&app.setup.input)
-    )));
-    setup_error(app, lines);
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("word {}  ", app.setup.asked[app.setup.asking] + 1),
+            theme.label_focused(),
+        ),
+        Span::raw(mask(&app.setup.input)),
+    ]));
+    setup_error(app, lines, theme);
 }
 
-fn import(app: &App, lines: &mut Vec<Line<'static>>) {
+fn import(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
     lines.push(Line::raw(
         "type or paste a private key (64 hex digits) or a recovery phrase (12 or 24 words)",
     ));
     lines.push(Line::default());
-    lines.push(Line::raw(format!("secret  {}", mask(&app.setup.input))));
-    setup_error(app, lines);
+    lines.push(Line::from(vec![
+        Span::styled("secret  ", theme.label_focused()),
+        Span::raw(mask(&app.setup.input)),
+    ]));
+    setup_error(app, lines, theme);
 }
 
-fn existing(app: &App, lines: &mut Vec<Line<'static>>) {
+fn existing(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
     lines.push(Line::raw(
         "the path of an encrypted JSON keystore, absolute or starting with ~/",
     ));
     lines.push(Line::default());
-    lines.push(Line::raw(format!("path  {}", app.setup.path)));
-    setup_error(app, lines);
+    lines.push(Line::from(vec![
+        Span::styled("path  ", theme.label_focused()),
+        Span::raw(app.setup.path.clone()),
+    ]));
+    setup_error(app, lines, theme);
 }
 
-fn watch_address(app: &App, lines: &mut Vec<Line<'static>>) {
+fn watch_address(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
     lines.push(Line::raw(
         "the address to watch: 0x and 40 hex digits, checksummed or all lowercase",
     ));
     lines.push(Line::default());
-    lines.push(Line::raw(format!("address  {}", app.setup.address)));
-    setup_error(app, lines);
+    lines.push(Line::from(vec![
+        Span::styled("address  ", theme.label_focused()),
+        Span::raw(app.setup.address.clone()),
+    ]));
+    setup_error(app, lines, theme);
 }
 
-fn new_password(app: &App, lines: &mut Vec<Line<'static>>) {
+fn new_password(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
     lines.push(Line::raw(
         "choose a password to encrypt the keystore with, at least 8 characters",
     ));
     lines.push(Line::default());
     let field = |entry: Entry, label: &str, text: &str| {
-        let marker = if app.setup.entry == entry { ">" } else { " " };
-        Line::raw(format!("{marker} {label:<9} {}", mask(text)))
+        let focused = app.setup.entry == entry;
+        let marker = if focused { "▸" } else { " " };
+        let style = if focused {
+            theme.label_focused()
+        } else {
+            theme.label()
+        };
+        Line::from(vec![
+            Span::styled(format!("{marker} {label:<9} "), style),
+            Span::raw(mask(text)),
+        ])
     };
     lines.push(field(Entry::First, "password", &app.password));
     lines.push(field(Entry::Again, "again", &app.setup.again));
     if app.setup.saving {
-        lines.push(Line::raw("encrypting and saving the keystore..."));
+        lines.push(Line::styled(
+            "encrypting and saving the keystore...",
+            theme.muted(),
+        ));
     }
-    setup_error(app, lines);
+    setup_error(app, lines, theme);
 }
 
-fn setup_error(app: &App, lines: &mut Vec<Line<'static>>) {
+fn setup_error(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
     if let Some(error) = &app.setup.error {
-        lines.push(error_line(error));
+        lines.push(error_line(error, theme));
     }
 }
 
@@ -1156,26 +1315,29 @@ fn mask(text: &str) -> String {
     "*".repeat(text.chars().count())
 }
 
-fn unlock(app: &App, lines: &mut Vec<Line<'static>>) {
+fn unlock(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
     lines.push(Line::raw("unlock your keystore to send from it"));
     lines.push(Line::default());
-    lines.push(Line::raw(format!("password  {}", mask(&app.password))));
+    lines.push(Line::from(vec![
+        Span::styled("password  ", theme.label_focused()),
+        Span::raw(mask(&app.password)),
+    ]));
     if app.unlocking {
-        lines.push(Line::raw("unlocking..."));
+        lines.push(Line::styled("unlocking...", theme.muted()));
     }
     if let Some(error) = &app.unlock_error {
-        lines.push(error_line(error));
+        lines.push(error_line(error, theme));
     }
 }
 
 /// Pushes the form, returning the index of its token row.
-fn form(app: &App, rows: &mut Vec<Row>) -> usize {
+fn form(app: &App, rows: &mut Vec<Row>, theme: Theme) -> usize {
     let from = app
         .sender
         .map(|sender| sender.to_checksum(None))
         .unwrap_or_default();
     rows.push(Row::Form {
-        label: Span::raw("  from    "),
+        label: Span::styled("  from    ", theme.label()),
         values: vec![
             Span::raw(from),
             Span::raw(balance(app.balance(Asset::Eth), Asset::Eth)),
@@ -1183,17 +1345,23 @@ fn form(app: &App, rows: &mut Vec<Row>) -> usize {
     });
     let asset = app.form.asset;
     let field = |name: Field, label: &str, values: Vec<Span<'static>>| {
-        let marker = if app.form.field == name { ">" } else { " " };
+        let focused = app.form.field == name;
+        let marker = if focused { "▸" } else { " " };
+        let style = if focused {
+            theme.label_focused()
+        } else {
+            theme.label()
+        };
         Row::Form {
-            label: Span::raw(format!("{marker} {label:<7} ")),
+            label: Span::styled(format!("{marker} {label:<7} "), style),
             values,
         }
     };
     let mut token = vec![
-        Span::raw(format!("< {} >", asset.symbol())),
+        Span::styled(format!("< {} >", asset.symbol()), theme.accent()),
         Span::raw(balance(app.balance(asset), asset)),
     ];
-    let dim = Style::default().add_modifier(Modifier::DIM);
+    let dim = theme.muted();
     if app.form.field == Field::Token {
         token.push(Span::styled("Enter to choose", dim));
     }
@@ -1208,11 +1376,11 @@ fn form(app: &App, rows: &mut Vec<Row>) -> usize {
         vec![Span::raw(app.form.amount.clone())],
     ));
     if let Some(error) = &app.form.amount_error {
-        rows.push(Row::Text(error_line(error)));
+        rows.push(Row::Text(error_line(error, theme)));
     }
     rows.push(field(Field::To, "to", vec![Span::raw(app.form.to.clone())]));
     if let Some(error) = &app.form.to_error {
-        rows.push(Row::Text(error_line(error)));
+        rows.push(Row::Text(error_line(error, theme)));
     } else {
         match app.resolution() {
             Some(Resolution::Pending) => {
@@ -1222,28 +1390,28 @@ fn form(app: &App, rows: &mut Vec<Row>) -> usize {
                 format!("          → {}", address.to_checksum(None)),
                 dim,
             ))),
-            Some(Resolution::Failed(reason)) => rows.push(Row::Text(error_line(reason))),
+            Some(Resolution::Failed(reason)) => rows.push(Row::Text(error_line(reason, theme))),
             None => {}
         }
         if let Some(warning) = app.to_warning() {
             rows.push(Row::Text(Line::styled(
                 format!("          {warning}"),
-                Style::default().fg(Color::Yellow),
+                theme.warning(),
             )));
         }
     }
-    let fee = match app.fee() {
-        Some(Ok(fee)) => fee_text(fee),
-        Some(Err(reason)) => reason.clone(),
-        None if app.form.to.is_empty() || app.form.amount.is_empty() => String::new(),
-        None => "estimating...".to_owned(),
+    let fee_span = match app.fee() {
+        Some(Ok(fee)) => Span::raw(fee_text(fee)),
+        Some(Err(reason)) => Span::styled(reason.clone(), theme.danger()),
+        None if app.form.to.is_empty() || app.form.amount.is_empty() => Span::raw(String::new()),
+        None => Span::styled("estimating...", dim),
     };
     rows.push(Row::Form {
-        label: Span::raw("  fee     "),
-        values: vec![Span::raw(fee)],
+        label: Span::styled("  fee     ", theme.label()),
+        values: vec![fee_span],
     });
     if let Some(error) = &app.form.fee_error {
-        rows.push(Row::Text(error_line(error)));
+        rows.push(Row::Text(error_line(error, theme)));
     }
     token_row
 }
@@ -1273,7 +1441,7 @@ fn watched(app: &App) -> Vec<Row> {
 
 /// The open token list below body line `below`: the filter, then each matching asset with
 /// its balance, the highlighted one marked.
-fn picker_popup(app: &App, below: usize) -> Option<Popup> {
+fn picker_popup(app: &App, below: usize, theme: Theme) -> Option<Popup> {
     let picker = app.form.picker.as_ref()?;
     let assets = app.assets();
     let width = |text: fn(Asset) -> &'static str| {
@@ -1290,29 +1458,35 @@ fn picker_popup(app: &App, below: usize) -> Option<Popup> {
         .into_iter()
         .enumerate()
         .map(|(at, asset)| {
-            let marker = if at == highlighted { ">" } else { " " };
-            Line::raw(format!(
+            let selected = at == highlighted;
+            let marker = if selected { "▸" } else { " " };
+            let text = format!(
                 "{marker} {:<symbols$}  {:<names$}  {}",
                 asset.symbol(),
                 asset.name(),
                 balance(app.balance(asset), asset)
-            ))
+            );
+            if selected {
+                Line::styled(text, theme.selected_row())
+            } else {
+                Line::raw(text)
+            }
         })
         .collect();
     if rows.is_empty() {
-        rows.push(Line::raw("no token matches"));
+        rows.push(Line::styled("no token matches", theme.muted()));
     }
     Some(Popup {
         below,
-        filter: Line::raw(format!("filter  {}", picker.filter)),
+        filter: Line::from(vec![
+            Span::styled("filter  ", theme.label()),
+            Span::raw(picker.filter.clone()),
+        ]),
         rows,
         highlighted,
-        hint: app.tokens_unproven.then(|| {
-            Line::styled(
-                TOKENS_UNPROVEN,
-                Style::default().add_modifier(Modifier::DIM),
-            )
-        }),
+        hint: app
+            .tokens_unproven
+            .then(|| Line::styled(TOKENS_UNPROVEN, theme.muted())),
     })
 }
 
@@ -1331,7 +1505,7 @@ impl Popup {
     /// keeping the highlighted one, with a dim count above and below for those left out.
     /// When even that is too tall, the rows come first, then the counts, the filter and
     /// the hint.
-    fn lines(&self, room: usize) -> Vec<Line<'static>> {
+    fn lines(&self, room: usize, theme: Theme) -> Vec<Line<'static>> {
         let fit = room
             .saturating_sub(1 + usize::from(self.hint.is_some()))
             .max(1);
@@ -1350,10 +1524,7 @@ impl Popup {
             }
         };
         let more = |arrow: &str, hidden: usize| {
-            Line::styled(
-                format!("{arrow} {hidden} more"),
-                Style::default().add_modifier(Modifier::DIM),
-            )
+            Line::styled(format!("{arrow} {hidden} more"), theme.muted())
         };
         let mut lines = vec![self.filter.clone()];
         if start > 0 {
@@ -1398,44 +1569,63 @@ impl Popup {
     }
 }
 
-fn review(app: &App, lines: &mut Vec<Line<'static>>) {
+fn review(app: &App, theme: Theme) -> Body {
     let Some(review) = &app.review else {
-        return;
+        return plain(|_| {});
     };
     let draft = review.draft;
-    lines.push(Line::raw("review the transfer"));
-    lines.push(Line::default());
-    lines.push(Line::raw(format!(
-        "  network  {} (chain id {})",
-        app.network, app.chain_id
-    )));
+    let field = |label: &'static str, value: Span<'static>| {
+        Line::from(vec![
+            Span::styled(format!("{label:<9}  "), theme.label()),
+            value,
+        ])
+    };
+    let mut lines = vec![field(
+        "network",
+        Span::raw(format!("{} (chain id {})", app.network, app.chain_id)),
+    )];
     match &review.name {
         Some(name) => {
-            lines.push(Line::raw(format!("  to       {name}")));
+            lines.push(field("to", Span::raw(name.to_string())));
             lines.push(Line::raw(format!(
                 "           {}",
                 draft.to.to_checksum(None)
             )));
         }
-        None => lines.push(Line::raw(format!(
-            "  to       {}",
-            draft.to.to_checksum(None)
-        ))),
+        None => lines.push(field("to", Span::raw(draft.to.to_checksum(None)))),
     }
-    lines.push(Line::raw(format!(
-        "  amount   {}",
-        show(draft.amount, draft.asset)
-    )));
-    lines.push(Line::raw(format!("  max fee  {}", fee_text(&review.fee))));
+    lines.push(field("amount", Span::raw(show(draft.amount, draft.asset))));
+    lines.push(field("max fee", Span::raw(fee_text(&review.fee))));
+    let max_total = match draft.asset {
+        Asset::Eth => show(
+            draft.amount.saturating_add(review.fee.max_cost()),
+            Asset::Eth,
+        ),
+        Asset::Token(_) => format!(
+            "{} + up to {}",
+            show(draft.amount, draft.asset),
+            show(review.fee.max_cost(), Asset::Eth)
+        ),
+    };
+    lines.push(field("max total", Span::styled(max_total, theme.accent())));
     lines.push(Line::default());
     match review.refused {
-        Some(reason) => lines.push(error_line(reason)),
-        None => lines.push(Line::raw("y signs and sends · n goes back")),
+        Some(reason) => lines.push(Line::styled(reason, theme.danger())),
+        None => lines.push(Line::from(vec![
+            Span::styled("y", theme.keycap()),
+            Span::raw(" signs and sends · "),
+            Span::styled("n", theme.keycap()),
+            Span::raw(" goes back"),
+        ])),
+    }
+    Body::Review {
+        title: " review the transfer ",
+        lines,
     }
 }
 
 /// The transfer under way: a scene with the cat once its receipt is verified, else a page.
-fn sending(app: &App, now: Instant) -> Body {
+fn sending(app: &App, now: Instant, theme: Theme) -> Body {
     let Some(sending) = &app.sending else {
         return plain(|_| {});
     };
@@ -1454,27 +1644,46 @@ fn sending(app: &App, now: Instant) -> Body {
         sending.draft.to.to_checksum(None)
     ))];
     if let Some(hash) = sending.hash {
-        lines.push(Line::raw(format!("hash {hash}")));
+        lines.push(Line::from(vec![
+            Span::styled("hash ", theme.label()),
+            Span::raw(hash.to_string()),
+        ]));
     }
-    let status = match &sending.state {
-        SendState::Signing => "signing and sending...".to_owned(),
-        SendState::Pending if sending.still_pending() => format!(
-            "still pending after {} blocks; chibi keeps rebroadcasting it and bumps no fee",
-            sending.pending_heads
+    let (status, style) = match &sending.state {
+        SendState::Signing => ("signing and sending...".to_owned(), theme.muted()),
+        SendState::Pending if sending.still_pending() => (
+            format!(
+                "still pending after {} blocks; chibi keeps rebroadcasting it and bumps no fee",
+                sending.pending_heads
+            ),
+            theme.warning(),
         ),
-        SendState::Pending => "pending: waiting to be included in a block".to_owned(),
-        SendState::Included => "included in a block; verifying the receipt...".to_owned(),
-        SendState::Succeeded => "sent! the receipt is verified with status 1".to_owned(),
-        SendState::Failed => "the transfer failed: the verified receipt has status 0".to_owned(),
-        SendState::Rejected(reason) => format!("not sent: {reason}"),
-        SendState::Dropped => {
+        SendState::Pending => (
+            "pending: waiting to be included in a block".to_owned(),
+            theme.muted(),
+        ),
+        SendState::Included => (
+            "included in a block; verifying the receipt...".to_owned(),
+            theme.muted(),
+        ),
+        SendState::Succeeded => (
+            "sent! the receipt is verified with status 1".to_owned(),
+            theme.verified(),
+        ),
+        SendState::Failed => (
+            "the transfer failed: the verified receipt has status 0".to_owned(),
+            theme.danger(),
+        ),
+        SendState::Rejected(reason) => (format!("not sent: {reason}"), theme.danger()),
+        SendState::Dropped => (
             "this transfer was replaced or dropped: its nonce was used by another transaction"
-                .to_owned()
-        }
+                .to_owned(),
+            theme.danger(),
+        ),
     };
-    lines.push(Line::raw(status));
+    lines.push(Line::styled(status, style));
     if let (SendState::Succeeded | SendState::Failed, Some(hash)) = (&sending.state, sending.hash) {
-        lines.push(Line::raw(app.explorer.tx_url(hash)));
+        lines.push(Line::styled(app.explorer.tx_url(hash), theme.info()));
     }
     match ascii {
         Some(ascii) => Body::Scene {
@@ -1536,9 +1745,111 @@ fn hanging(text: &str, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
+/// Renders a [`DetailLine::Field`] with `label_style` on the label and `value_style` on the
+/// value, breaking long values into [`HANGING_INDENT`] continuations at `width`.
+fn hanging_field(
+    label: &'static str,
+    value: &str,
+    label_style: Style,
+    value_style: Style,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let prefix = format!("  {label:<11}  ");
+    let prefix_cols = prefix.chars().count();
+    if value.trim().is_empty() {
+        return hanging(&format!("  {label}"), width)
+            .into_iter()
+            .map(|line| line.style(label_style))
+            .collect();
+    }
+    if prefix_cols + value.chars().count() <= width {
+        return vec![Line::from(vec![
+            Span::styled(prefix, label_style),
+            Span::styled(value.to_owned(), value_style),
+        ])];
+    }
+    let mut lines = Vec::new();
+    let first_word = value.split(' ').find(|word| !word.is_empty());
+    let mut current_prefix =
+        if first_word.is_some_and(|word| prefix_cols + word.chars().count() <= width) {
+            Some(Span::styled(prefix, label_style))
+        } else {
+            lines.extend(
+                hanging(&format!("  {label}"), width)
+                    .into_iter()
+                    .map(|line| line.style(label_style)),
+            );
+            None
+        };
+    let mut value_buf = if current_prefix.is_some() {
+        String::new()
+    } else {
+        HANGING_INDENT.to_owned()
+    };
+    let mut fresh = true;
+    let mut gap = 1;
+    for word in value.trim_start_matches(' ').split(' ') {
+        if word.is_empty() {
+            gap += 1;
+            continue;
+        }
+        let used = current_prefix
+            .as_ref()
+            .map_or(0, |span| span.content.chars().count())
+            + value_buf.chars().count();
+        if !fresh {
+            if used + gap + word.chars().count() > width {
+                lines.push(finish_field_line(
+                    current_prefix.take(),
+                    std::mem::replace(&mut value_buf, HANGING_INDENT.to_owned()),
+                    value_style,
+                ));
+            } else {
+                value_buf.extend(std::iter::repeat_n(' ', gap));
+            }
+        }
+        let mut word = word;
+        loop {
+            let used = current_prefix
+                .as_ref()
+                .map_or(0, |span| span.content.chars().count())
+                + value_buf.chars().count();
+            let room = width.saturating_sub(used).max(1);
+            let Some((split, _)) = word.char_indices().nth(room) else {
+                value_buf.push_str(word);
+                break;
+            };
+            value_buf.push_str(&word[..split]);
+            lines.push(finish_field_line(
+                current_prefix.take(),
+                std::mem::replace(&mut value_buf, HANGING_INDENT.to_owned()),
+                value_style,
+            ));
+            word = &word[split..];
+        }
+        fresh = false;
+        gap = 1;
+    }
+    if current_prefix.is_some() || !value_buf.is_empty() {
+        lines.push(finish_field_line(current_prefix, value_buf, value_style));
+    }
+    lines
+}
+
+fn finish_field_line(
+    prefix: Option<Span<'static>>,
+    text: String,
+    value_style: Style,
+) -> Line<'static> {
+    match prefix {
+        Some(prefix) => Line::from(vec![prefix, Span::styled(text, value_style)]),
+        None => Line::styled(text, value_style),
+    }
+}
+
 /// The history pane: the account, its dim coverage line, then a table of its entries with
 /// the selected one marked.
-fn history(app: &App) -> Body {
+fn history(app: &App, theme: Theme) -> Body {
     let Some(account) = app.history_account() else {
         return rows(Vec::new());
     };
@@ -1549,11 +1860,16 @@ fn history(app: &App) -> Body {
         .as_ref()
         .and_then(|pane| Some((pane.read.as_ref()?, pane.selected)));
     let Some(((_, history), selected)) = read.filter(|((read, _), _)| *read == account) else {
-        head.push(text("  reading history...".to_owned()));
+        head.push(Row::Text(Line::styled(
+            "  reading history...",
+            theme.muted(),
+        )));
         return rows(head);
     };
-    let dim = Style::default().add_modifier(Modifier::DIM);
-    head.push(Row::Hanging(format!("  {}", history.coverage), dim));
+    head.push(Row::Hanging(
+        format!("  {}", history.coverage),
+        theme.muted(),
+    ));
     if history.entries.is_empty() {
         return rows(head);
     }
@@ -1565,10 +1881,10 @@ fn history(app: &App) -> Body {
     }
 }
 
-/// The selected entry's details from display row `first` on, each line whole and wrapped
-/// under itself; the table when nothing is selected or the entries read are about another
-/// account than the one in view.
-fn detail(app: &App, first: usize) -> Body {
+/// The selected entry's details from display row `first` on, rendered directly from
+/// [`DetailLine`] with semantic styles; the table when nothing is selected or the entries
+/// read are about another account than the one in view.
+fn detail(app: &App, first: usize, theme: Theme) -> Body {
     let account = app.history_account();
     let selected = app.history.as_ref().and_then(|pane| {
         let (_, history) = pane
@@ -1578,15 +1894,40 @@ fn detail(app: &App, first: usize) -> Body {
         history.entries.get(pane.selected)
     });
     let Some(entry) = selected else {
-        return history(app);
+        return history(app, theme);
     };
     let rows = entry
         .detail
         .iter()
         .map(|line| match line {
             DetailLine::Blank => Row::Text(Line::default()),
-            DetailLine::Field { .. } | DetailLine::Text(_) => {
-                Row::Hanging(format!("  {line}"), Style::default())
+            DetailLine::Field { label, value } => {
+                let value_style = match (*label, value.as_str()) {
+                    ("status", "success") => theme.verified(),
+                    ("status", "failed") => theme.danger(),
+                    _ => Style::new(),
+                };
+                Row::DetailField {
+                    label,
+                    value: value.clone(),
+                    label_style: theme.label(),
+                    value_style,
+                }
+            }
+            DetailLine::Text(text) => {
+                let style = if text.starts_with("https://") || text.starts_with("http://") {
+                    theme.info()
+                } else if text.contains("zero transfer you did not send") || text.starts_with('⚠')
+                {
+                    theme.danger()
+                } else if text.starts_with('+') {
+                    theme.inflow()
+                } else if text.starts_with('-') {
+                    theme.outflow()
+                } else {
+                    Style::new()
+                };
+                Row::Hanging(format!("  {text}"), style)
             }
         })
         .collect();
@@ -1684,8 +2025,8 @@ fn keys(app: &App) -> &'static [&'static str] {
 
 /// `keys` joined by ` · `, dim, as many to a row as fit in `width` columns, none split
 /// across rows.
-fn footer_lines(keys: &[&'static str], width: u16) -> Vec<Line<'static>> {
-    let dim = Style::default().add_modifier(Modifier::DIM);
+fn footer_lines(keys: &[&'static str], width: u16, theme: Theme) -> Vec<Line<'static>> {
+    let dim = theme.muted();
     let separator = Span::raw(" · ");
     let mut lines = Vec::new();
     let mut line = Line::default().style(dim);
@@ -1704,8 +2045,8 @@ fn footer_lines(keys: &[&'static str], width: u16) -> Vec<Line<'static>> {
     lines
 }
 
-fn error_line(text: &str) -> Line<'static> {
-    Line::styled(format!("          {text}"), Style::default().fg(Color::Red))
+fn error_line(text: &str, theme: Theme) -> Line<'static> {
+    Line::styled(format!("          {text}"), theme.danger())
 }
 
 fn balance(amount: Option<U256>, asset: Asset) -> String {
@@ -1751,11 +2092,14 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::{Buffer, Cell};
+    use ratatui::style::{Color, Modifier};
 
     use super::*;
+    use crate::style::ColorProfile;
     use crate::tui::app::{
         Balances, EXCITED_FOR, EnsName, HistoryLines, HistoryPane, Picker, Review, Sending,
     };
+    use crate::tui::theme;
     use crate::tui::transfer::Draft;
 
     const SENDER: Address = address!("0x17c5185167401ed00cf5f5b2fc97d9bbfdb7d025");
@@ -1882,7 +2226,7 @@ mod tests {
     fn waiting_with_pixel_cats_draws_the_dozing_cat_in_half_blocks() {
         const OUTLINE: Color = Color::Rgb(59, 42, 32);
         let mut app = waiting();
-        app.pixel_cats = true;
+        app.color_profile = ColorProfile::TrueColor;
         app.width = 100;
         let buffer = drawn(&app, &[], 100, 30);
         let cell = |x: u16, y: u16| {
@@ -1920,7 +2264,7 @@ mod tests {
     #[test]
     fn waiting_sits_in_a_rounded_card_with_the_cat_twice_as_big_and_centered() {
         let mut app = waiting();
-        app.pixel_cats = true;
+        app.color_profile = ColorProfile::TrueColor;
         app.width = 120;
         let buffer = drawn(&app, &[], 120, 40);
         let card = Rect::new(2, 2, 116, 36);
@@ -1932,7 +2276,7 @@ mod tests {
         ] {
             assert_eq!(buffer[at].symbol(), corner, "{at:?}");
         }
-        let header = header_line(&app).to_string();
+        let header = header_line(&app, Theme::new(app.color_profile)).to_string();
         assert!(row_from(&buffer, 3, 2).starts_with(&header), "{header}");
         for y in 0..40 {
             for x in 0..120 {
@@ -1953,7 +2297,7 @@ mod tests {
     #[test]
     fn the_cat_is_its_own_size_on_an_80_by_24_terminal() {
         let mut app = waiting();
-        app.pixel_cats = true;
+        app.color_profile = ColorProfile::TrueColor;
         app.width = 80;
         let buffer = drawn(&app, &[], 80, 24);
         assert_eq!(buffer[(2, 1)].symbol(), "╭");
@@ -2018,7 +2362,7 @@ mod tests {
         for expected in [
             "from    0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025   3.00 ETH",
             "  token   < ETH >   3.00 ETH",
-            "> amount",
+            "▸ amount",
             "  to",
             "  fee",
             "Enter review",
@@ -2031,7 +2375,7 @@ mod tests {
     fn the_header_names_the_primary_name_before_the_address() {
         let mut app = ready();
         assert_eq!(
-            header_line(&app).to_string(),
+            header_line(&app, Theme::new(app.color_profile)).to_string(),
             "chibi · sepolia · 0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025"
         );
         app.balances(Balances {
@@ -2039,7 +2383,7 @@ mod tests {
             ..app.balances.clone()
         });
         assert_eq!(
-            header_line(&app).to_string(),
+            header_line(&app, Theme::new(app.color_profile)).to_string(),
             "chibi · sepolia · weihan.eth · 0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025"
         );
     }
@@ -2055,7 +2399,7 @@ mod tests {
         let rows = inside_rows(&app, 120, 40);
         let to = rows
             .iter()
-            .position(|row| row == "> to      weihan.eth")
+            .position(|row| row == "▸ to      weihan.eth")
             .unwrap();
         assert_eq!(rows[to + 1], "          resolving...");
 
@@ -2144,11 +2488,11 @@ mod tests {
         let rows = inside_rows(&app, 120, 40);
         let to = rows
             .iter()
-            .position(|row| row.trim_start() == "to       weihan.eth")
+            .position(|row| row.contains("to         weihan.eth"))
             .unwrap();
-        assert_eq!(
-            rows[to + 1].trim_start(),
-            "0x3499ddf9E66b53Ca484554d5309Bf32521AAE5a7"
+        assert!(
+            rows[to + 1].contains("0x3499ddf9E66b53Ca484554d5309Bf32521AAE5a7"),
+            "{rows:#?}"
         );
         assert_eq!(rows[to + 1].find("0x"), rows[to].find("weihan"));
     }
@@ -2158,7 +2502,7 @@ mod tests {
         let mut app = ready();
         app.width = 120;
         let plain = drawn(&app, &[], 120, 30);
-        app.pixel_cats = true;
+        app.color_profile = ColorProfile::TrueColor;
         let with_cat = drawn(&app, &[], 120, 30);
         let form_right = (2..14)
             .flat_map(|y| (4..116).map(move |x| (x, y)))
@@ -2170,7 +2514,11 @@ mod tests {
         for y in 0..30 {
             for x in 0..120 {
                 if plain[(x, y)].symbol() != " " {
-                    assert_eq!(plain[(x, y)], with_cat[(x, y)], "({x}, {y})");
+                    assert_eq!(
+                        plain[(x, y)].symbol(),
+                        with_cat[(x, y)].symbol(),
+                        "({x}, {y})"
+                    );
                 }
                 if half_block(with_cat[(x, y)].symbol()) {
                     assert!(x > form_right, "({x}, {y}) right of {form_right}");
@@ -2193,13 +2541,15 @@ mod tests {
         app.pinned(6, 6, true);
         assert_eq!(cat_columns(&drawn(&app, &[], 120, 40)), 32);
 
-        app.pixel_cats = false;
+        app.color_profile = ColorProfile::Ansi16;
         app.width = 60;
-        let narrow = drawn(&app, &[], 60, 30);
-        app.pixel_cats = true;
-        assert_eq!(drawn(&app, &[], 60, 30), narrow);
+        let narrow = sized(&app, &[], 60, 30);
+        app.color_profile = ColorProfile::TrueColor;
+        assert_eq!(sized(&app, &[], 60, 30), narrow);
+        assert!(self::cat_cells(&drawn(&app, &[], 60, 30)).is_empty());
         app.width = 100;
-        assert_eq!(drawn(&app, &[], 60, 30), narrow);
+        assert_eq!(sized(&app, &[], 60, 30), narrow);
+        assert!(self::cat_cells(&drawn(&app, &[], 60, 30)).is_empty());
     }
 
     #[test]
@@ -2225,7 +2575,10 @@ mod tests {
             .find(|&x| buffer[(x, row)].symbol() == "m")
             .unwrap();
         assert!(buffer[(hint_x, row)].modifier.contains(Modifier::DIM));
-        assert!(!buffer[(6, row)].modifier.contains(Modifier::DIM));
+        let token_x = (0..100)
+            .find(|&x| buffer[(x, row)].symbol() == "<")
+            .unwrap();
+        assert!(!buffer[(token_x, row)].modifier.contains(Modifier::DIM));
 
         app.pinned(6, 6, true);
         assert!(!screen(&app, &[]).contains(HINT));
@@ -2265,7 +2618,7 @@ mod tests {
         let closed = drawn(&app, &[], 120, 40);
         let shown = sized(&app, &[], 120, 40);
         assert!(
-            shown.contains("> token   < WETH >   0.50 WETH   Enter to choose   more tokens"),
+            shown.contains("▸ token   < WETH >   0.50 WETH   Enter to choose   more tokens"),
             "{shown}"
         );
         assert!(
@@ -2285,23 +2638,23 @@ mod tests {
         let open = drawn(&app, &[], 120, 40);
         let shown = sized(&app, &[], 120, 40);
         for expected in [
-            "┌choose a token",
+            "╭choose a token",
             "│  ETH   Ether              3.00 ETH",
             "│  USDC  USD Coin (Circle)  25.00 USDC",
-            "│> WETH  Wrapped Ether      0.50 WETH",
+            "│▸ WETH  Wrapped Ether      0.50 WETH",
             "│more tokens appear once their balances are proven",
-            "└type to filter · Enter pick · Esc cancel",
+            "╰type to filter · Enter pick · Esc cancel",
         ] {
             assert!(shown.contains(expected), "{expected}\n{shown}");
         }
         let corner = |symbol: &str| {
             (0..40)
                 .flat_map(|y| (0..120).map(move |x| (x, y)))
-                .find(|&at| open[at].symbol() == symbol)
+                .find(|&at| open[at].symbol() == symbol && closed[at].symbol() != symbol)
                 .unwrap()
         };
-        let (left, top) = corner("┌");
-        let (right, bottom) = corner("┘");
+        let (left, top) = corner("╭");
+        let (right, bottom) = corner("╯");
         assert_eq!((left, top), (6, 6), "{shown}");
         for y in 0..40 {
             for x in 0..120 {
@@ -2361,7 +2714,7 @@ mod tests {
             [
                 "  from    0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025",
                 "          4.019083742425574983 ETH",
-                "> token   < ETH >   4.019083742425574983 ETH   Enter to choose",
+                "▸ token   < ETH >   4.019083742425574983 ETH   Enter to choose",
                 "          more tokens appear once their balances are proven",
                 "  amount",
                 "  to",
@@ -2381,7 +2734,7 @@ mod tests {
             rows[1..4],
             [
                 "  from    0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025   4.019083742425574983 ETH",
-                "> token   < ETH >   4.019083742425574983 ETH   Enter to choose   more tokens appear once their balances are proven",
+                "▸ token   < ETH >   4.019083742425574983 ETH   Enter to choose   more tokens appear once their balances are proven",
                 "  amount",
             ],
             "{rows:#?}"
@@ -2392,7 +2745,7 @@ mod tests {
             rows[1..4],
             [
                 "  from    0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025   4.019083742425574983 ETH",
-                "> token   < ETH >   4.019083742425574983 ETH   Enter to choose",
+                "▸ token   < ETH >   4.019083742425574983 ETH   Enter to choose",
                 "  amount",
             ],
             "{rows:#?}"
@@ -2451,7 +2804,7 @@ mod tests {
             rows[1..4],
             [
                 "  from    0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025   3.00 ETH",
-                "> token   < WETH >   0.50 WETH   Enter to choose",
+                "▸ token   < WETH >   0.50 WETH   Enter to choose",
                 "          more tokens appear once their balances are proven",
             ],
             "{rows:#?}"
@@ -2465,11 +2818,11 @@ mod tests {
         let corner = |symbol: &str| {
             (0..24)
                 .flat_map(|y| (0..80).map(move |x| (x, y)))
-                .find(|&at| open[at].symbol() == symbol)
+                .find(|&at| open[at].symbol() == symbol && closed[at].symbol() != symbol)
                 .unwrap()
         };
-        let (left, top) = corner("┌");
-        let (right, bottom) = corner("┘");
+        let (left, top) = corner("╭");
+        let (right, bottom) = corner("╯");
         assert_eq!((left, top), (6, 6), "{shown}");
         for y in 0..24 {
             for x in 0..80 {
@@ -2505,8 +2858,8 @@ mod tests {
         });
         let open = drawn(&app, &[], 120, 10);
         let shown = sized(&app, &[], 120, 10);
-        assert!(shown.contains("┌choose a token"), "{shown}");
-        assert!(shown.contains("│> WETH"), "{shown}");
+        assert!(shown.contains("╭choose a token"), "{shown}");
+        assert!(shown.contains("│▸ WETH"), "{shown}");
         for y in [8, 9] {
             for x in 0..120 {
                 assert_eq!(open[(x, y)], closed[(x, y)], "({x}, {y})\n{shown}");
@@ -2525,7 +2878,7 @@ mod tests {
         };
         let text = |room| {
             popup
-                .lines(room)
+                .lines(room, Theme::new(ColorProfile::Plain))
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
@@ -2567,7 +2920,7 @@ mod tests {
         });
         let open = drawn(&app, &[], 120, 13);
         let shown = sized(&app, &[], 120, 13);
-        for expected in ["│↑ 5 more", "│  TE ", "│  TF ", "│> TG "] {
+        for expected in ["│↑ 5 more", "│  TE ", "│  TF ", "│▸ TG "] {
             assert!(shown.contains(expected), "{expected}\n{shown}");
         }
         assert!(!shown.contains("│  TD "), "{shown}");
@@ -2685,7 +3038,7 @@ mod tests {
         let shown = screen(&app, &[]);
         for expected in [
             "no keystore yet: set up the wallet to send from",
-            "> create a new wallet",
+            "▸ create a new wallet",
             "  import a private key or recovery phrase",
             "  use an existing keystore file",
             "  just watch balances, without a wallet",
@@ -2694,7 +3047,7 @@ mod tests {
             assert!(shown.contains(expected), "{expected}\n{shown}");
         }
         app.setup.choice = Choice::Existing;
-        assert!(screen(&app, &[]).contains("> use an existing keystore file"));
+        assert!(screen(&app, &[]).contains("▸ use an existing keystore file"));
     }
 
     #[test]
@@ -2752,7 +3105,7 @@ mod tests {
         app.setup.entry = Entry::Again;
         let shown = screen(&app, &[]);
         assert!(shown.contains("  password  ********"), "{shown}");
-        assert!(shown.contains("> again     *******"), "{shown}");
+        assert!(shown.contains("▸ again     *******"), "{shown}");
         assert!(!shown.contains("hunter"), "{shown}");
     }
 
@@ -2883,7 +3236,10 @@ mod tests {
         const HINT: &str = "more tokens appear once their balances are proven";
         let mut app = watching();
         assert_eq!(app.screen, Screen::Watching);
-        assert_eq!(header_line(&app).to_string(), "chibi · sepolia · watching");
+        assert_eq!(
+            header_line(&app, Theme::new(app.color_profile)).to_string(),
+            "chibi · sepolia · watching"
+        );
         let shown = inside(&app, &[], 120, 40);
         let weihan = shown
             .find("0x3499ddf9E66b53Ca484554d5309Bf32521AAE5a7   weihan.eth   3.00 ETH   1.50 TKN")
@@ -2904,7 +3260,7 @@ mod tests {
     #[test]
     fn watching_clips_on_tiny_terminals_without_panicking() {
         let mut app = watching();
-        app.pixel_cats = true;
+        app.color_profile = ColorProfile::TrueColor;
         app.width = 120;
         let logs: Vec<String> = (0..30).map(|i| format!("log line {i}")).collect();
         for logs_open in [false, true] {
@@ -2976,12 +3332,14 @@ mod tests {
         };
         let hint = || vec![Row::Text(Line::raw("hint"))];
         let text = |list: WatchList, height: u16| {
-            list.rows(height)
+            list.rows(height, Theme::new(ColorProfile::Plain))
                 .into_iter()
                 .take(usize::from(height))
                 .map(|row| match row {
                     Row::Text(line) => line.to_string().trim_end().to_owned(),
-                    Row::Form { .. } | Row::Hanging(..) => unreachable!(),
+                    Row::Form { .. } | Row::Hanging(..) | Row::DetailField { .. } => {
+                        unreachable!()
+                    }
                 })
                 .collect::<Vec<_>>()
         };
@@ -3180,67 +3538,70 @@ mod tests {
 
     /// [`five_entries`] as a table in a body 112 columns wide, nothing selected.
     const AT_112: [&str; 6] = [
-        "  Txn Hash     Block       Age  From          To           Amount                    Fee",
-        "  0x671e…4543  11,969,090  7m   you           0xd72A…8146  -1.00 USDC                <0.000001",
-        "  0x9a3c…01fe  11,966,550  2h   you           you          0.000000001 ETH           0.000016",
-        "  withdrawal   11,962,690  13h  validator 42  you          +0.50 ETH",
-        "  0x5b20…77aa  11,962,527  13h  you           ⚠ hidden     ⚠ 0.00 USDC",
-        "  0x0c4d…9e31  11,856,400  2d   you           0xAbFC…D06f  -0.000000000001669629 E…  0.000512",
+        "  Txn Hash          Block  Age  From          To                             Amount        Fee",
+        "  0x671e…4543  11,969,090   7m  you           0xd72A…8146                -1.00 USDC  <0.000001",
+        "  0x9a3c…01fe  11,966,550   2h  you           you                   0.000000001 ETH   0.000016",
+        "  withdrawal   11,962,690  13h  validator 42  you                         +0.50 ETH",
+        "  0x5b20…77aa  11,962,527  13h  you           ⚠ hidden                  ⚠ 0.00 USDC",
+        "  0x0c4d…9e31  11,856,400   2d  you           0xAbFC…D06f  -0.000000000001669629 E…   0.000512",
     ];
 
     /// [`five_entries`] in a body 88 columns wide: Block dropped, Fee kept.
     const AT_88: [&str; 6] = [
-        "  Txn Hash     Age  From          To           Amount                    Fee",
-        "  0x671e…4543  7m   you           0xd72A…8146  -1.00 USDC                <0.000001",
-        "  0x9a3c…01fe  2h   you           you          0.000000001 ETH           0.000016",
-        "  withdrawal   13h  validator 42  you          +0.50 ETH",
-        "  0x5b20…77aa  13h  you           ⚠ hidden     ⚠ 0.00 USDC",
-        "  0x0c4d…9e31  2d   you           0xAbFC…D06f  -0.000000000001669629 E…  0.000512",
+        "  Txn Hash     Age  From          To                             Amount        Fee",
+        "  0x671e…4543   7m  you           0xd72A…8146                -1.00 USDC  <0.000001",
+        "  0x9a3c…01fe   2h  you           you                   0.000000001 ETH   0.000016",
+        "  withdrawal   13h  validator 42  you                         +0.50 ETH",
+        "  0x5b20…77aa  13h  you           ⚠ hidden                  ⚠ 0.00 USDC",
+        "  0x0c4d…9e31   2d  you           0xAbFC…D06f  -0.000000000001669629 E…   0.000512",
     ];
 
     /// [`five_entries`] in a body 72 columns wide: Block and Fee dropped.
     const AT_72: [&str; 6] = [
-        "  Txn Hash     Age  From          To           Amount",
-        "  0x671e…4543  7m   you           0xd72A…8146  -1.00 USDC",
-        "  0x9a3c…01fe  2h   you           you          0.000000001 ETH",
-        "  withdrawal   13h  validator 42  you          +0.50 ETH",
-        "  0x5b20…77aa  13h  you           ⚠ hidden     ⚠ 0.00 USDC",
-        "  0x0c4d…9e31  2d   you           0xAbFC…D06f  -0.000000000001669629 E…",
+        "  Txn Hash     Age  From          To                             Amount",
+        "  0x671e…4543   7m  you           0xd72A…8146                -1.00 USDC",
+        "  0x9a3c…01fe   2h  you           you                   0.000000001 ETH",
+        "  withdrawal   13h  validator 42  you                         +0.50 ETH",
+        "  0x5b20…77aa  13h  you           ⚠ hidden                  ⚠ 0.00 USDC",
+        "  0x0c4d…9e31   2d  you           0xAbFC…D06f  -0.000000000001669629 E…",
     ];
 
     /// [`five_entries`] in a body 60 columns wide: From dropped too, Txn Hash kept.
     const AT_60: [&str; 6] = [
-        "  Txn Hash     Age  To           Amount",
-        "  0x671e…4543  7m   0xd72A…8146  -1.00 USDC",
-        "  0x9a3c…01fe  2h   you          0.000000001 ETH",
-        "  withdrawal   13h  you          +0.50 ETH",
-        "  0x5b20…77aa  13h  ⚠ hidden     ⚠ 0.00 USDC",
-        "  0x0c4d…9e31  2d   0xAbFC…D06f  -0.000000000001669629 E…",
+        "  Txn Hash     Age  To                             Amount",
+        "  0x671e…4543   7m  0xd72A…8146                -1.00 USDC",
+        "  0x9a3c…01fe   2h  you                   0.000000001 ETH",
+        "  withdrawal   13h  you                         +0.50 ETH",
+        "  0x5b20…77aa  13h  ⚠ hidden                  ⚠ 0.00 USDC",
+        "  0x0c4d…9e31   2d  0xAbFC…D06f  -0.000000000001669629 E…",
     ];
 
     /// [`five_entries`] in a body 42 columns wide: From and Txn Hash dropped too, Amount cut.
     const AT_42: [&str; 6] = [
-        "  Age  To           Amount",
-        "  7m   0xd72A…8146  -1.00 USDC",
-        "  2h   you          0.000000001 ETH",
-        "  13h  you          +0.50 ETH",
-        "  13h  ⚠ hidden     ⚠ 0.00 USDC",
-        "  2d   0xAbFC…D06f  -0.000000000001669629…",
+        "  Age  To                           Amount",
+        "   7m  0xd72A…8146              -1.00 USDC",
+        "   2h  you                 0.000000001 ETH",
+        "  13h  you                       +0.50 ETH",
+        "  13h  ⚠ hidden                ⚠ 0.00 USDC",
+        "   2d  0xAbFC…D06f  -0.000000000001669629…",
     ];
 
-    /// `table` with row `at` (0 for the first under the heading) marked selected.
+    /// `table` with its header rule and row `at` (0 for the first under the rule) marked selected.
     fn marked(table: &[&str], at: usize) -> Vec<String> {
-        table
-            .iter()
-            .enumerate()
-            .map(|(n, row)| {
-                if n == at + 1 {
-                    format!("> {}", &row[2..])
-                } else {
-                    (*row).to_owned()
-                }
-            })
-            .collect()
+        let mut out = Vec::with_capacity(table.len() + 1);
+        out.push(table[0].to_owned());
+        out.push(format!(
+            "  {}",
+            "─".repeat(table[0].chars().count().saturating_sub(2))
+        ));
+        for (n, row) in table[1..].iter().enumerate() {
+            if n == at {
+                out.push(format!("▸ {}", &row[2..]));
+            } else {
+                out.push((*row).to_owned());
+            }
+        }
+        out
     }
 
     /// `app` with history on and `entries` read for `account`.
@@ -3275,7 +3636,7 @@ mod tests {
         );
         let rows = inside_rows(&app, 120, 30);
         assert_eq!(rows[..4], ["", account, &format!("  {COVERAGE}"), ""]);
-        assert_eq!(rows[4..10], marked(&AT_112, 0), "{rows:#?}");
+        assert_eq!(rows[4..11], marked(&AT_112, 0), "{rows:#?}");
         assert_eq!(
             rows.last().unwrap(),
             "up/down choose · Enter details · h/Esc close · l logs · q quit"
@@ -3283,9 +3644,9 @@ mod tests {
 
         press(&mut app, KeyCode::Down);
         let rows = inside_rows(&app, 120, 30);
-        assert_eq!(rows[4..10], marked(&AT_112, 1), "{rows:#?}");
+        assert_eq!(rows[4..11], marked(&AT_112, 1), "{rows:#?}");
         press(&mut app, KeyCode::Esc);
-        assert!(inside(&app, &[], 120, 30).contains("> amount"));
+        assert!(inside(&app, &[], 120, 30).contains("▸ amount"));
     }
 
     #[test]
@@ -3305,7 +3666,7 @@ mod tests {
                 .position(|row| row == table[0])
                 .unwrap_or_else(|| panic!("{width}: {rows:#?}"));
             assert_eq!(
-                rows[heading..heading + 6],
+                rows[heading..heading + 7],
                 marked(&table, 0),
                 "{width}: {rows:#?}"
             );
@@ -3341,12 +3702,12 @@ mod tests {
         press(&mut app, KeyCode::Down);
         assert_eq!(inside_rows(&app, 120, 30), rows);
         press(&mut app, KeyCode::Esc);
-        assert_eq!(inside_rows(&app, 120, 30)[4..10], marked(&AT_112, 0));
+        assert_eq!(inside_rows(&app, 120, 30)[4..11], marked(&AT_112, 0));
 
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Backspace);
-        assert_eq!(inside_rows(&app, 120, 30)[4..10], marked(&AT_112, 1));
+        assert_eq!(inside_rows(&app, 120, 30)[4..11], marked(&AT_112, 1));
     }
 
     #[test]
@@ -3475,15 +3836,15 @@ mod tests {
             .collect();
         let mut app = read(ready(), SENDER, entries);
         press(&mut app, KeyCode::Char('h'));
-        let table = |app: &App| inside_rows(app, 120, 16)[5..11].to_vec();
+        let table = |app: &App| inside_rows(app, 120, 16)[6..11].to_vec();
         let rows = table(&app);
-        assert!(rows[0].starts_with("> tx 0 ") && rows[5].starts_with("  tx 5 "));
+        assert!(rows[0].starts_with("▸ tx 0 ") && rows[4].starts_with("  tx 4 "));
         for _ in 0..10 {
             press(&mut app, KeyCode::Down);
         }
         let rows = table(&app);
-        assert!(rows[0].starts_with("  tx 5 "), "{rows:#?}");
-        assert!(rows[5].starts_with("> tx 10 "), "{rows:#?}");
+        assert!(rows[0].starts_with("  tx 6 "), "{rows:#?}");
+        assert!(rows[4].starts_with("▸ tx 10 "), "{rows:#?}");
     }
 
     #[test]
@@ -3510,7 +3871,7 @@ mod tests {
         for _ in 0..10 {
             press(&mut app, KeyCode::Down);
             let rows = rows_of(&app, 20, 16);
-            assert!(rows.iter().any(|row| row.starts_with("> ")), "{rows:#?}");
+            assert!(rows.iter().any(|row| row.starts_with("▸ ")), "{rows:#?}");
         }
 
         let app = read(watching_only(&[WEIHAN]), WEIHAN, five_entries());
@@ -3532,7 +3893,10 @@ mod tests {
             buffer[(x, y)].fg
         };
         assert_eq!(colour_of("⚠ 0.00 USDC"), Color::Red);
-        assert_eq!(colour_of("+0.50 ETH"), Color::Reset);
+        assert_eq!(colour_of("⚠ hidden"), Color::Red);
+        assert_eq!(colour_of("+0.50 ETH"), Color::Green);
+        assert_eq!(colour_of("-1.00 USDC"), Color::Yellow);
+        assert_eq!(colour_of("0.000000001 ETH"), Color::Reset);
     }
 
     #[test]
@@ -3656,7 +4020,7 @@ mod tests {
     #[test]
     fn the_send_form_shows_the_newest_entries_as_a_table_under_it_with_the_cat_in_place() {
         let mut app = ready();
-        app.pixel_cats = true;
+        app.color_profile = ColorProfile::TrueColor;
         app.width = 120;
         let alone = drawn(&app, &[], 120, 40);
         let app = read(app, SENDER, five_entries());
@@ -3784,5 +4148,319 @@ mod tests {
             );
             assert_eq!(drawn(&app, &[], 120, 40), before);
         }
+    }
+
+    #[test]
+    fn no_color_emits_zero_ansi_colors_across_every_screen() {
+        let assert_zero_color = |name: &str, app: &App, logs: &[String]| {
+            let buffer = drawn(app, logs, 120, 40);
+            for y in 0..40 {
+                for x in 0..120 {
+                    let cell = &buffer[(x, y)];
+                    assert_eq!(
+                        (cell.fg, cell.bg),
+                        (Color::Reset, Color::Reset),
+                        "{name} ({x}, {y}) symbol={:?}",
+                        cell.symbol()
+                    );
+                }
+            }
+        };
+        let logs = vec!["INFO starting".to_owned()];
+
+        let mut unlock = App::new(Network::Sepolia, 11_155_111, REGISTRY, true);
+        unlock.color_profile = ColorProfile::Plain;
+        unlock.unlock_error = Some("wrong password, try again".to_owned());
+        unlock.notice = Some("a notice".to_owned());
+        assert_zero_color("unlock", &unlock, &logs);
+
+        for screen in [
+            Screen::Menu,
+            Screen::Backup,
+            Screen::Confirm,
+            Screen::Import,
+            Screen::Existing,
+            Screen::Password,
+            Screen::WatchAddress,
+        ] {
+            let mut app = setting_up();
+            app.color_profile = ColorProfile::Plain;
+            app.screen = screen;
+            app.setup.phrase = Some(zeroize::Zeroizing::new(ANVIL_PHRASE.to_owned()));
+            app.setup.error = Some("an error".to_owned());
+            app.notice = Some("a notice".to_owned());
+            assert_zero_color(&format!("{screen:?}"), &app, &logs);
+        }
+
+        let mut wait = waiting();
+        wait.color_profile = ColorProfile::Plain;
+        wait.width = 120;
+        assert_zero_color("waiting", &wait, &logs);
+
+        let mut excited = waiting();
+        excited.color_profile = ColorProfile::Plain;
+        excited.width = 120;
+        excited.startup(Startup::FoundStatePeer, Instant::now());
+        assert_zero_color("excited", &excited, &logs);
+
+        let mut form = read(ready(), SENDER, five_entries());
+        form.color_profile = ColorProfile::Plain;
+        form.width = 120;
+        form.logs = true;
+        form.notice = Some("a notice".to_owned());
+        form.form.amount_error = Some("bad amount".to_owned());
+        form.form.to_error = Some("bad to".to_owned());
+        form.form.fee_error = Some("bad fee".to_owned());
+        assert_zero_color("ready", &form, &logs);
+
+        form.form.to_error = None;
+        form.form.asset = Asset::Token(TKN);
+        form.form.to = TKN.address.to_checksum(None);
+        assert_zero_color("ready-warning", &form, &logs);
+
+        form.form.picker = Some(Picker {
+            filter: String::new(),
+            highlighted: Asset::Eth,
+        });
+        assert_zero_color("picker", &form, &logs);
+        form.form.picker = None;
+
+        press(&mut form, KeyCode::Char('h'));
+        assert_zero_color("history-list", &form, &logs);
+        press(&mut form, KeyCode::Enter);
+        assert_zero_color("history-detail", &form, &logs);
+
+        let mut watch = read(watching(), WEIHAN, five_entries());
+        watch.color_profile = ColorProfile::Plain;
+        watch.width = 120;
+        watch.notice = Some("watch notice".to_owned());
+        assert_zero_color("watching", &watch, &logs);
+
+        let mut paused = ready();
+        paused.color_profile = ColorProfile::Plain;
+        paused.width = 120;
+        paused.health(101, 0);
+        assert_zero_color("paused", &paused, &logs);
+
+        for refused in [None, Some(crate::tui::app::MAINNET_REFUSED)] {
+            let mut rev = ready();
+            rev.color_profile = ColorProfile::Plain;
+            rev.screen = Screen::Review;
+            rev.review = Some(Review {
+                draft: Draft {
+                    asset: Asset::Eth,
+                    to: WEIHAN,
+                    amount: U256::from(1_000_000_000_000_000u64),
+                },
+                name: Some(EnsName::parse("weihan.eth").unwrap()),
+                fee: Fee {
+                    gas_limit: 21_000,
+                    max_fee_per_gas: 2_750_000_000,
+                    max_priority_fee_per_gas: 1_000_000_000,
+                },
+                refused,
+            });
+            assert_zero_color("review", &rev, &logs);
+        }
+
+        for state in [
+            SendState::Signing,
+            SendState::Pending,
+            SendState::Included,
+            SendState::Succeeded,
+            SendState::Failed,
+            SendState::Rejected("nonce too low".to_owned()),
+            SendState::Dropped,
+        ] {
+            let mut app = ready();
+            app.color_profile = ColorProfile::Plain;
+            app.width = 120;
+            app.screen = Screen::Sending;
+            app.sending = Some(Sending {
+                draft: Draft {
+                    asset: Asset::Eth,
+                    to: SENDER,
+                    amount: U256::from(1_000_000_000u64),
+                },
+                hash: Some(alloy_primitives::b256!(
+                    "0xb7f9b94255de07145c869c658b4a1b7f6fcfe3e155c56b031e7a2254c5f286e5"
+                )),
+                state,
+                pending_heads: 12,
+            });
+            assert_zero_color("sending", &app, &logs);
+        }
+    }
+
+    #[test]
+    fn the_side_cat_stays_anchored_to_the_right_edge_while_typing() {
+        let mut app = ready();
+        app.color_profile = ColorProfile::TrueColor;
+        app.width = 120;
+        app.pinned(6, 6, true);
+        let before = drawn(&app, &[], 120, 40);
+        let cat_before = cat_cells(&before);
+        assert!(!cat_before.is_empty());
+        let right_edge = cat_before.iter().map(|&(x, _, _)| x).max().unwrap();
+        let body = inner(Rect::new(0, 0, 120, 40), 0);
+        assert_eq!(right_edge, body.right() - 1);
+
+        // Grow the widest form row beyond `from` while still leaving room for the 32-col cat.
+        app.form.field = Field::To;
+        app.form.to = "a-very-long-subname.of-an-ethereum-name.example.eth.test.domain".to_owned();
+        let after = drawn(&app, &[], 120, 40);
+        assert_eq!(cat_cells(&after), cat_before);
+    }
+
+    #[test]
+    fn the_token_picker_uses_a_rounded_border_and_selected_row_style() {
+        let mut app = on_the_token_row();
+        app.color_profile = ColorProfile::TrueColor;
+        app.form.picker = Some(Picker {
+            filter: String::new(),
+            highlighted: app.assets()[2],
+        });
+        let buffer = drawn(&app, &[], 120, 40);
+        assert_eq!(buffer[(6, 6)].symbol(), "╭");
+        assert_eq!(buffer[(6, 6)].fg, theme::BRAND_ORANGE);
+        let shown = sized(&app, &[], 120, 40);
+        assert!(shown.contains("╭choose a token"), "{shown}");
+        assert!(shown.contains("│▸ WETH"), "{shown}");
+        let weth_y = (0..40)
+            .find(|&y| row_from(&buffer, 0, y).contains("▸ WETH"))
+            .unwrap();
+        let marker_x = (0..120)
+            .find(|&x| buffer[(x, weth_y)].symbol() == "▸")
+            .unwrap();
+        assert_eq!(buffer[(marker_x, weth_y)].fg, theme::CAT_CREAM);
+        assert_eq!(buffer[(marker_x, weth_y)].bg, theme::CAT_OUTLINE);
+    }
+
+    #[test]
+    fn review_renders_inside_a_rounded_frame_with_max_total_and_mainnet_refusal() {
+        let fee = Fee {
+            gas_limit: 21_000,
+            max_fee_per_gas: 2_750_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+        };
+        let mut app = ready();
+        app.color_profile = ColorProfile::TrueColor;
+        app.screen = Screen::Review;
+        app.review = Some(Review {
+            draft: Draft {
+                asset: Asset::Eth,
+                to: WEIHAN,
+                amount: U256::from(1_000_000_000_000_000u64),
+            },
+            name: Some(EnsName::parse("weihan.eth").unwrap()),
+            fee,
+            refused: None,
+        });
+        let buffer = drawn(&app, &[], 120, 40);
+        let text = inside(&app, &[], 120, 40);
+        assert!(text.contains("╭"), "{text}");
+        assert!(text.contains("╯"), "{text}");
+        assert!(text.contains("max total"), "{text}");
+        assert!(text.contains("0.00105775 ETH"), "{text}");
+        let top_corner = (4..116)
+            .flat_map(|x| (3..37).map(move |y| (x, y)))
+            .find(|&at| buffer[at].symbol() == "╭")
+            .expect("inner review frame");
+        assert_eq!(buffer[top_corner].fg, theme::BRAND_ORANGE);
+
+        app.review = Some(Review {
+            draft: Draft {
+                asset: Asset::Token(TKN),
+                to: WEIHAN,
+                amount: U256::from(1_500_000),
+            },
+            name: None,
+            fee,
+            refused: Some(crate::tui::app::MAINNET_REFUSED),
+        });
+        let buffer = drawn(&app, &[], 120, 40);
+        let text = inside(&app, &[], 120, 40);
+        assert!(text.contains("1.50 TKN + up to 0.00005775 ETH"), "{text}");
+        let refused_pos = (0..40)
+            .flat_map(|y| (0..120).map(move |x| (x, y)))
+            .find(|&(x, y)| row_from(&buffer, x, y).starts_with(crate::tui::app::MAINNET_REFUSED))
+            .expect("mainnet refusal");
+        assert_eq!(buffer[refused_pos].fg, theme::CORAL_ERR);
+    }
+
+    #[test]
+    fn detail_styles_fields_status_bait_and_explorer_links_structurally() {
+        let mut entries = five_entries();
+        entries[0].detail.insert(
+            7,
+            DetailLine::Text(
+                "-0.00 USDC to 0x1111111111111111111111111111111111111111 (zero transfer you did not send; do not copy this address)".to_owned(),
+            ),
+        );
+        let mut app = read(ready(), SENDER, entries);
+        app.color_profile = ColorProfile::TrueColor;
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Enter);
+        let buffer = drawn(&app, &[], 120, 40);
+        let cell_of = |text: &str| {
+            let (x, y) = (0..40)
+                .flat_map(|y| (0..120).map(move |x| (x, y)))
+                .find(|&(x, y)| row_from(&buffer, x, y).starts_with(text))
+                .unwrap_or_else(|| panic!("missing {text}"));
+            buffer[(x, y)].clone()
+        };
+        assert!(cell_of("status").modifier.contains(Modifier::DIM));
+        assert_eq!(cell_of("success").fg, theme::SAGE_OK);
+        assert_eq!(cell_of("-0.00 USDC to 0x1111").fg, theme::CORAL_ERR);
+        assert_eq!(
+            cell_of("https://sepolia.etherscan.io/tx/").fg,
+            theme::PERIWINKLE
+        );
+    }
+
+    #[test]
+    fn history_table_right_aligns_numbers_draws_a_header_rule_and_tints_flows_and_bait() {
+        let mut app = read(ready(), SENDER, five_entries());
+        app.color_profile = ColorProfile::TrueColor;
+        press(&mut app, KeyCode::Char('h'));
+        let buffer = drawn(&app, &[], 120, 40);
+        let rows = inside_rows(&app, 120, 40);
+        assert!(rows.iter().any(|row| row.contains("────")), "{rows:#?}");
+        let cell_of = |text: &str| {
+            let (x, y) = (0..40)
+                .flat_map(|y| (0..120).map(move |x| (x, y)))
+                .find(|&(x, y)| row_from(&buffer, x, y).starts_with(text))
+                .unwrap_or_else(|| panic!("missing {text}"));
+            buffer[(x, y)].clone()
+        };
+        assert_eq!(cell_of("+0.50 ETH").fg, theme::SAGE_OK);
+        assert_eq!(cell_of("-1.00 USDC").fg, theme::AMBER_OUT);
+        assert_eq!(cell_of("⚠ 0.00 USDC").fg, theme::CORAL_ERR);
+        assert_eq!(cell_of("⚠ hidden").fg, theme::CORAL_ERR);
+        let marker = cell_of("▸ ");
+        assert_eq!(marker.fg, theme::CAT_CREAM);
+        assert_eq!(marker.bg, theme::CAT_OUTLINE);
+        // Right-aligned Age column: "7m" sits under the right edge of "Age".
+        let end_col = |row: &str, needle: &str| {
+            let start = row.find(needle).unwrap();
+            row[..start].chars().count() + needle.chars().count()
+        };
+        let header = rows.iter().find(|r| r.contains("Txn Hash")).unwrap();
+        let row0 = rows.iter().find(|r| r.contains("0x671e…4543")).unwrap();
+        assert_eq!(
+            end_col(header, "Age"),
+            end_col(row0, "7m"),
+            "{header}\n{row0}"
+        );
+        assert_eq!(
+            end_col(header, "Amount"),
+            end_col(row0, "-1.00 USDC"),
+            "{header}\n{row0}"
+        );
+        assert_eq!(
+            end_col(header, "Fee"),
+            end_col(row0, "<0.000001"),
+            "{header}\n{row0}"
+        );
     }
 }

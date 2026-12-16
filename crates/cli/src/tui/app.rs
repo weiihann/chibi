@@ -12,6 +12,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::activity::{self, format_units};
 use crate::config::{AddressError, parse_address};
+use crate::style::ColorProfile;
 use crate::tui::cat::Pose;
 use crate::tui::transfer::{Asset, Draft, Fee, Quote, Quoted};
 use crate::tui::wallet::{self, SECRET_BYTES, Secret};
@@ -659,8 +660,8 @@ pub struct App {
     pub notice: Option<String>,
     /// The wallet being set up.
     pub setup: Setup,
-    /// Whether cats are drawn in 24-bit colour pixels, else in ASCII.
-    pub pixel_cats: bool,
+    /// Active terminal colour capability; 24-bit pixel cats draw only under TrueColor.
+    pub color_profile: ColorProfile,
     /// The terminal's width in columns.
     pub width: u16,
     /// The terminal's height in rows.
@@ -719,7 +720,7 @@ impl App {
             last_request: RequestId(0),
             excited_since: None,
             serving: false,
-            pixel_cats: false,
+            color_profile: ColorProfile::Ansi16,
             width: 0,
             height: 0,
             detail_end: 0,
@@ -756,19 +757,26 @@ impl App {
 
     /// The pixel cat the screen up shows, if any: only these screens animate.
     pub fn cat(&self) -> Option<Pose> {
-        if !self.pixel_cats {
+        if !self.color_profile.supports_pixel_cats() {
             return None;
         }
-        let succeeded = self
-            .sending
-            .as_ref()
-            .is_some_and(|sending| sending.state == SendState::Succeeded);
         match self.screen {
             Screen::Waiting => Some(Pose::Dozing),
             Screen::Excited => Some(Pose::Excited),
             Screen::Paused => Some(Pose::Drowsy),
             Screen::Ready | Screen::Watching if self.width >= SIDE_CAT_COLUMNS => Some(Pose::Idle),
-            Screen::Sending if succeeded => Some(Pose::Happy),
+            Screen::Sending => match self.sending.as_ref().map(|sending| &sending.state) {
+                Some(SendState::Succeeded) => Some(Pose::Happy),
+                Some(SendState::Failed) => Some(Pose::Sad),
+                Some(
+                    SendState::Signing
+                    | SendState::Pending
+                    | SendState::Included
+                    | SendState::Rejected(_)
+                    | SendState::Dropped,
+                )
+                | None => None,
+            },
             Screen::Menu
             | Screen::Backup
             | Screen::Confirm
@@ -779,8 +787,7 @@ impl App {
             | Screen::Unlock
             | Screen::Ready
             | Screen::Watching
-            | Screen::Review
-            | Screen::Sending => None,
+            | Screen::Review => None,
         }
     }
 
@@ -2416,19 +2423,21 @@ mod tests {
     #[test]
     fn only_the_cat_screens_animate_and_only_with_pixel_cats() {
         let mut app = App::new(Network::Sepolia, SEPOLIA_ID, REGISTRY, false);
-        app.pixel_cats = true;
+        app.color_profile = ColorProfile::TrueColor;
         app.width = 100;
         assert_eq!((app.screen, app.cat()), (Screen::Unlock, None));
         app.unlocked(Ok(SENDER));
         assert_eq!(app.cat(), Some(Pose::Dozing));
-        app.pixel_cats = false;
+        app.color_profile = ColorProfile::Ansi16;
         assert_eq!(app.cat(), None);
-        app.pixel_cats = true;
+        app.color_profile = ColorProfile::Plain;
+        assert_eq!(app.cat(), None);
+        app.color_profile = ColorProfile::TrueColor;
         app.startup(Startup::FoundStatePeer, Instant::now());
         assert_eq!(app.cat(), Some(Pose::Excited));
 
         let mut app = ready(Network::Sepolia);
-        app.pixel_cats = true;
+        app.color_profile = ColorProfile::TrueColor;
         app.width = 69;
         assert_eq!((app.screen, app.cat()), (Screen::Ready, None));
         app.width = 70;
@@ -2450,22 +2459,22 @@ mod tests {
         );
 
         let mut app = App::new(Network::Sepolia, SEPOLIA_ID, REGISTRY, false);
-        app.pixel_cats = true;
+        app.color_profile = ColorProfile::TrueColor;
         app.width = 100;
         app.setup(None);
         assert_eq!((app.screen, app.cat()), (Screen::Menu, None));
     }
 
     #[test]
-    fn a_failed_transfer_shows_no_pixel_cat() {
+    fn a_failed_transfer_shows_the_sad_pixel_cat() {
         let mut app = ready(Network::Sepolia);
-        app.pixel_cats = true;
+        app.color_profile = ColorProfile::TrueColor;
         app.width = 100;
         submit(&mut app, "1", BOB, Ok(FEE));
         press(&mut app, KeyCode::Char('y'));
         app.sent(Ok(TxHash::ZERO));
         app.tracked(Tracked::Receipt { success: false });
-        assert_eq!(app.cat(), None);
+        assert_eq!(app.cat(), Some(Pose::Sad));
     }
 
     #[test]

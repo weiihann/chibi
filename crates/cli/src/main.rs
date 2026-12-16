@@ -12,6 +12,7 @@ mod init;
 mod names;
 mod rpc;
 mod run;
+mod style;
 mod tui;
 
 use std::collections::BTreeMap;
