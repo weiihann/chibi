@@ -2,6 +2,7 @@
 //! nothing.
 
 use std::fmt::Write;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use alloy_primitives::U256;
@@ -12,8 +13,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
 
 use super::app::{
-    App, BACKUP_WARNING, Choice, Entry, Field, HistoryMode, PAUSED, Resolution, SIDE_CAT_COLUMNS,
-    Screen, SendState, show,
+    App, BACKUP_WARNING, Choice, Entry, Field, HistoryMode, PAUSED, ResolveState, SIDE_CAT_COLUMNS,
+    Screen, SendState, UnlockOrigin, show,
 };
 use super::cat::{self, Pose};
 use super::input::{SecretInput, TextInput};
@@ -86,6 +87,9 @@ const HAPPY: [&str; 4] = ["  /\\_/\\", " ( ^.^ )  ~", "  > ^ <", " (\")_(\")"];
 
 /// The cat at a failed receipt.
 const SAD: [&str; 4] = ["  /\\_/\\", " ( ;.; )", "  > ^ <", " (\")_(\")"];
+
+/// Braille spinner frames shown while scrypt unlocks or encrypts a keystore.
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 /// What the screen shows, built from the [`App`] on the control loop and drawn on the render
 /// thread. Passwords and typed secrets are already masked; the one secret it can hold is the
@@ -1298,7 +1302,10 @@ fn new_password(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
     lines.push(field(Entry::Again, "again", &app.setup.again));
     if app.setup.saving {
         lines.push(Line::styled(
-            "encrypting and saving the keystore...",
+            format!(
+                "{} encrypting and saving the keystore...",
+                pick(&SPINNER, app.frame)
+            ),
             theme.muted(),
         ));
     }
@@ -1385,14 +1392,34 @@ fn secret_spans(input: &SecretInput, focused: bool, theme: Theme) -> Vec<Span<'s
     spans
 }
 
+/// Formats `path` with a leading `~/` when it lives under `home`.
+fn shorten_path(path: &Path, home: Option<&Path>) -> String {
+    if let Some(rest) = home.and_then(|home| path.strip_prefix(home).ok()) {
+        if rest.as_os_str().is_empty() {
+            return "~".to_owned();
+        }
+        return format!("~/{}", rest.display());
+    }
+    path.display().to_string()
+}
+
 fn unlock(app: &App, lines: &mut Vec<Line<'static>>, theme: Theme) {
     lines.push(Line::raw("unlock your keystore to send from it"));
+    if let Some(path) = &app.keystore {
+        lines.push(Line::styled(
+            shorten_path(path, app.setup.home.as_deref()),
+            theme.muted(),
+        ));
+    }
     lines.push(Line::default());
     let mut spans = vec![Span::styled("password  ", theme.label_focused())];
     spans.extend(secret_spans(&app.password, !app.unlocking, theme));
     lines.push(Line::from(spans));
     if app.unlocking {
-        lines.push(Line::styled("unlocking...", theme.muted()));
+        lines.push(Line::styled(
+            format!("{} unlocking...", pick(&SPINNER, app.frame)),
+            theme.muted(),
+        ));
     }
     if let Some(error) = &app.unlock_error {
         lines.push(error_line(error, theme));
@@ -1465,15 +1492,15 @@ fn form(app: &App, rows: &mut Vec<Row>, theme: Theme) -> usize {
         rows.push(Row::Text(error_line(error, theme)));
     } else {
         match app.resolution() {
-            Some(Resolution::Pending) => {
+            ResolveState::Debouncing { .. } | ResolveState::InFlight { .. } => {
                 rows.push(Row::Text(Line::styled("          resolving...", dim)));
             }
-            Some(Resolution::Resolved(address)) => rows.push(Row::Text(Line::styled(
+            ResolveState::Resolved { address, .. } => rows.push(Row::Text(Line::styled(
                 format!("          → {}", address.to_checksum(None)),
                 dim,
             ))),
-            Some(Resolution::Failed(reason)) => rows.push(Row::Text(error_line(reason, theme))),
-            None => {}
+            ResolveState::Failed { reason, .. } => rows.push(Row::Text(error_line(reason, theme))),
+            ResolveState::Idle => {}
         }
         if let Some(warning) = app.to_warning() {
             rows.push(Row::Text(Line::styled(
@@ -1485,8 +1512,8 @@ fn form(app: &App, rows: &mut Vec<Row>, theme: Theme) -> usize {
     let fee_span = match app.fee() {
         Some(Ok(fee)) => Span::raw(fee_text(fee)),
         Some(Err(reason)) => Span::styled(reason.clone(), theme.danger()),
-        None if app.form.to.is_empty() || app.form.amount.is_empty() => Span::raw(String::new()),
-        None => Span::styled("estimating...", dim),
+        None if app.is_estimating() => Span::styled("estimating...", dim),
+        None => Span::raw(String::new()),
     };
     rows.push(Row::Form {
         label: Span::styled("  fee     ", theme.label()),
@@ -2070,7 +2097,10 @@ fn keys(app: &App) -> &'static [&'static str] {
             "Esc back to the menu",
         ],
         Screen::WatchAddress => &["Enter watch", "ctrl+u clear", "Esc back"],
-        Screen::Unlock => &["Enter unlock", "ctrl+u clear", "Tab watch only", "Esc quit"],
+        Screen::Unlock if app.unlock_origin == UnlockOrigin::Direct => {
+            &["Enter unlock", "ctrl+u clear", "Tab watch only", "Esc quit"]
+        }
+        Screen::Unlock => &["Enter unlock", "ctrl+u clear", "Tab watch only", "Esc back"],
         Screen::Waiting | Screen::Excited | Screen::Paused | Screen::Watching => {
             &["l logs", "q quit"]
         }
@@ -2472,10 +2502,11 @@ mod tests {
     #[test]
     fn the_to_row_shows_a_name_resolving_then_its_address_or_why_not() {
         let mut app = ready();
+        let now = Instant::now();
         app.form.field = Field::To;
         app.form.to.set("weihan.eth");
         let weihan = EnsName::parse("weihan.eth").unwrap();
-        let (asked, id) = app.resolve_request().unwrap();
+        let (id, asked) = app.resolve_request(now).unwrap();
         assert_eq!(asked, weihan);
         let rows = inside_rows(&app, 120, 40);
         let to = rows
@@ -2484,7 +2515,7 @@ mod tests {
             .unwrap();
         assert_eq!(rows[to + 1], "          resolving...");
 
-        app.resolved(id, Ok(WEIHAN));
+        app.resolved(id, Ok(WEIHAN), now);
         let rows = inside_rows(&app, 120, 40);
         assert_eq!(
             rows[to + 1],
@@ -2493,8 +2524,8 @@ mod tests {
 
         let offchain = "offchain.eth is served offchain, which chibi does not follow";
         app.form.to.set("offchain.eth");
-        let (_, id) = app.resolve_request().unwrap();
-        app.resolved(id, Err(offchain.to_owned()));
+        let (id, _) = app.resolve_request(now).unwrap();
+        app.resolved(id, Err(offchain.to_owned()), now);
         let buffer = drawn(&app, &[], 120, 40);
         let rows = inside_rows(&app, 120, 40);
         assert_eq!(rows[to + 1], format!("          {offchain}"));
@@ -4656,6 +4687,59 @@ mod tests {
             !buffer[(stars_x + 6, pw_y)]
                 .modifier
                 .contains(Modifier::REVERSED)
+        );
+    }
+
+    #[test]
+    fn invalid_to_or_hoodi_ens_never_shows_estimating_on_the_fee_row() {
+        let mut app = ready();
+        app.form.amount.set("1");
+        app.form.to.set("0x123");
+        let rows = inside_rows(&app, 120, 40);
+        let fee = rows.iter().find(|row| row.contains("fee")).unwrap();
+        assert!(!fee.contains("estimating..."), "{fee}");
+
+        let mut hoodi = App::new(Network::Hoodi, 560_048, REGISTRY, false);
+        hoodi.unlocked(Ok(SENDER));
+        let now = Instant::now();
+        hoodi.startup(Startup::Serving, now);
+        hoodi.tick(now + super::super::app::EXCITED_FOR);
+        hoodi.health(100, 1);
+        hoodi.balances(Balances {
+            eth: Some(U256::from(3_000_000_000_000_000_000u64)),
+            tokens: Vec::new(),
+            name: None,
+        });
+        hoodi.form.amount.set("1");
+        hoodi.form.to.set("alice.eth");
+        let rows = inside_rows(&hoodi, 120, 40);
+        let fee = rows.iter().find(|row| row.contains("fee")).unwrap();
+        assert!(!fee.contains("estimating..."), "{fee}");
+    }
+
+    #[test]
+    fn unlock_shows_shortened_keystore_path_dimly_and_animates_braille_spinner() {
+        let mut app = App::new(Network::Sepolia, 11_155_111, REGISTRY, false);
+        app.setup.home = Some(std::path::PathBuf::from("/home/alice"));
+        app.keystore = Some(std::path::PathBuf::from(
+            "/home/alice/.config/chibi/keystores/0x1234.json",
+        ));
+        app.unlocking = true;
+        let rows = inside_rows(&app, 120, 40);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("~/.config/chibi/keystores/0x1234.json")),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("⠋ unlocking...")),
+            "{rows:#?}"
+        );
+        app.tick_frame();
+        let next = inside_rows(&app, 120, 40);
+        assert!(
+            next.iter().any(|row| row.contains("⠙ unlocking...")),
+            "{next:#?}"
         );
     }
 }

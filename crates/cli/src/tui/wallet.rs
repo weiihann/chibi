@@ -129,6 +129,41 @@ pub enum Saved {
     Unrecorded(PrivateKeySigner, PathBuf, String),
 }
 
+/// Why a keystore path or watched address could not be recorded in the config file.
+#[derive(Debug, thiserror::Error)]
+pub enum WalletError {
+    /// The config file or its directory could not be read or written.
+    #[error("cannot write {}: {source}", path.display())]
+    Write {
+        /// What was being written.
+        path: PathBuf,
+        /// Why it failed.
+        source: io::Error,
+    },
+    /// The config file exists but is not TOML chibi can edit, or the keystore path is invalid.
+    #[error("cannot add keystore to {}: {reason}", path.display())]
+    Config {
+        /// The config file.
+        path: PathBuf,
+        /// What was wrong.
+        reason: String,
+    },
+    /// The default config could not be created.
+    #[error(transparent)]
+    Save(#[from] ConfigError),
+}
+
+impl WalletError {
+    /// The failure reason without repeating the config path.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::Write { source, .. } => source.to_string(),
+            Self::Config { reason, .. } => reason.clone(),
+            Self::Save(err) => err.to_string(),
+        }
+    }
+}
+
 /// Why the wallet could not be saved.
 #[derive(Debug, thiserror::Error)]
 pub enum SaveError {
@@ -157,6 +192,16 @@ pub enum SaveError {
     /// The config could not be created.
     #[error(transparent)]
     Save(#[from] ConfigError),
+}
+
+impl From<WalletError> for SaveError {
+    fn from(err: WalletError) -> Self {
+        match err {
+            WalletError::Write { path, source } => Self::Write { path, source },
+            WalletError::Config { path, reason } => Self::Config { path, reason },
+            WalletError::Save(err) => Self::Save(err),
+        }
+    }
 }
 
 /// Encrypts `secret`'s key with `password` into `keystores/<checksummed address>.json` beside
@@ -217,7 +262,7 @@ fn save_with(
     let recorded = File::open(&dir)
         .and_then(|dir| dir.sync_all())
         .map_err(write_error(&dir))
-        .and_then(|()| record(config, &path, fault));
+        .and_then(|()| record(config, &path, fault).map_err(SaveError::from));
     Ok(match recorded {
         Ok(()) => Saved::Written(signer, path),
         Err(SaveError::Write { source, .. }) => Saved::Unrecorded(signer, path, source.to_string()),
@@ -256,13 +301,19 @@ fn publish(
     Ok(signer)
 }
 
+/// Sets `keystore` in the config file at `config`, keeping every other key, comment and
+/// permission, or creates it with the defaults and `keystore`.
+pub fn record_keystore(config: &Path, keystore: &Path) -> Result<(), WalletError> {
+    record(config, keystore, &|_| Ok(()))
+}
+
 /// Sets `keystore` in the config file at `config`, keeping everything else in it, or creates
 /// it with the defaults and `keystore`.
 fn record(
     config: &Path,
     keystore: &Path,
     fault: &dyn Fn(&Path) -> io::Result<()>,
-) -> Result<(), SaveError> {
+) -> Result<(), WalletError> {
     let created = Config {
         keystore: Some(keystore.to_owned()),
         ..Config::default()
@@ -298,11 +349,7 @@ pub fn record_address(config: &Path, address: Address) -> Result<(), String> {
         }
         Ok(())
     })
-    .map_err(|err| match err {
-        SaveError::Write { source, .. } => source.to_string(),
-        SaveError::Config { reason, .. } => reason,
-        SaveError::Derive(_) | SaveError::Encrypt(_) | SaveError::Save(_) => err.to_string(),
-    })
+    .map_err(|err| err.reason())
 }
 
 /// Applies `edit` to the config file at `config`, keeping everything else in it, or creates
@@ -312,8 +359,8 @@ fn edit_config(
     created: &Config,
     fault: &dyn Fn(&Path) -> io::Result<()>,
     edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(), String>,
-) -> Result<(), SaveError> {
-    let write_error = |source| SaveError::Write {
+) -> Result<(), WalletError> {
+    let write_error = |source| WalletError::Write {
         path: config.to_owned(),
         source,
     };
@@ -332,7 +379,7 @@ fn edit_config(
         }
         Err(err) => return Err(write_error(err)),
     };
-    let invalid = |reason: String| SaveError::Config {
+    let invalid = |reason: String| WalletError::Config {
         path: config.to_owned(),
         reason,
     };
@@ -697,6 +744,57 @@ mod tests {
         assert_eq!(fs::read_to_string(&config).unwrap(), text);
         assert_eq!(mode(&config), 0o400);
         assert_eq!(entries(dir.path()), vec![config]);
+    }
+
+    #[test]
+    fn record_keystore_creates_or_updates_config_keeping_other_keys_comments_and_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh").join("config.toml");
+        let keystore = Path::new("/keys/existing.json");
+        record_keystore(&fresh, keystore).unwrap();
+        assert_eq!(
+            Config::load(&fresh).unwrap(),
+            Some(Config {
+                keystore: Some(keystore.to_owned()),
+                ..Config::default()
+            })
+        );
+
+        let config = dir.path().join("config.toml");
+        let text = "# my chibi\n\
+                    network = \"hoodi\"\n\
+                    rpc_port = 8645\n\
+                    addresses = [\"0x0000000000000000000000000000000000000b0b\"]\n";
+        fs::write(&config, text).unwrap();
+        fs::set_permissions(&config, Permissions::from_mode(0o640)).unwrap();
+        let before = Config::load(&config).unwrap().unwrap();
+
+        record_keystore(&config, keystore).unwrap();
+        let written = fs::read_to_string(&config).unwrap();
+        assert!(written.starts_with(text), "{written}");
+        assert_eq!(
+            Config::load(&config).unwrap(),
+            Some(Config {
+                keystore: Some(keystore.to_owned()),
+                ..before
+            })
+        );
+        assert_eq!(mode(&config), 0o640);
+    }
+
+    #[test]
+    fn record_keystore_refuses_read_only_config_without_modifying_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let text = "network = \"sepolia\"\n";
+        fs::write(&config, text).unwrap();
+        fs::set_permissions(&config, Permissions::from_mode(0o400)).unwrap();
+
+        let err = record_keystore(&config, Path::new("/keys/existing.json")).unwrap_err();
+        assert!(matches!(err, WalletError::Write { .. }), "{err:?}");
+        assert!(!err.reason().is_empty());
+        assert_eq!(fs::read_to_string(&config).unwrap(), text);
+        assert_eq!(mode(&config), 0o400);
     }
 
     fn address_of_text(text: &str) -> Address {

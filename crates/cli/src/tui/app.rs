@@ -36,6 +36,12 @@ pub const EXCITED_FOR: Duration = Duration::from_millis(1500);
 /// How long one frame of a pixel cat stays up.
 pub const CAT_FRAME: Duration = Duration::from_millis(250);
 
+/// How long typing edits in `Amount` or `To` wait before asking the node for a fee quote.
+pub const QUOTE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// How long typing edits in `To` wait before asking the node to resolve an ENS name.
+pub const RESOLVE_DEBOUNCE: Duration = Duration::from_millis(300);
+
 /// The fewest terminal columns that show the idle cat beside the form.
 pub const SIDE_CAT_COLUMNS: u16 = 70;
 
@@ -208,19 +214,103 @@ impl fmt::Display for EnsName {
     }
 }
 
-/// Which resolution request an answer belongs to; each request gets a larger one.
+/// Generation identifier for a fee quote request; each request gets a larger one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RequestId(u64);
+pub struct QuoteId(u64);
 
-/// What the node answered for a name in the recipient field.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Resolution {
-    /// Asked; no answer yet.
-    Pending,
-    /// The name's address.
-    Resolved(Address),
-    /// Why it has no address chibi can send to.
-    Failed(String),
+/// Generation identifier for an ENS resolution request; each request gets a larger one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolveId(u64);
+
+/// Lifecycle of the fee quote for the transfer form.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum QuoteState {
+    /// No valid quote to ask (empty, invalid, unresolved, zero, over-balance, or unproven).
+    #[default]
+    Idle,
+    /// Waiting until `due` before asking `quote`, keeping `previous` visible on head refreshes.
+    Debouncing {
+        /// The quote to ask once `due` arrives.
+        quote: Quote,
+        /// When the debounce window expires.
+        due: Instant,
+        /// The prior completed answer kept visible while refreshing across heads.
+        previous: Option<Result<Quoted, String>>,
+    },
+    /// Asked the node under `id` at `head`.
+    InFlight {
+        /// The generation id matching the in-flight task.
+        id: QuoteId,
+        /// The quote asked.
+        quote: Quote,
+        /// The head at which it was asked.
+        head: u64,
+        /// The prior completed answer kept visible while refreshing across heads.
+        previous: Option<Result<Quoted, String>>,
+    },
+    /// Answered for `quote` at `head`.
+    Ready {
+        /// The generation id that produced this answer.
+        id: QuoteId,
+        /// The quote answered.
+        quote: Quote,
+        /// The head at which it was answered.
+        head: u64,
+        /// The node's answer.
+        result: Result<Quoted, String>,
+    },
+}
+
+/// Lifecycle of ENS resolution for the recipient field.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ResolveState {
+    /// The recipient field is not a resolvable ENS name.
+    #[default]
+    Idle,
+    /// Waiting until `due` before asking the node to resolve `name`.
+    Debouncing {
+        /// The parsed name waiting to be resolved.
+        name: EnsName,
+        /// When the debounce window expires.
+        due: Instant,
+    },
+    /// Asked the node under `id` at `head`.
+    InFlight {
+        /// The generation id matching the in-flight task.
+        id: ResolveId,
+        /// The name being resolved.
+        name: EnsName,
+        /// The head at which it was asked.
+        head: u64,
+    },
+    /// Resolved `name` to `address`.
+    Resolved {
+        /// The resolved name.
+        name: EnsName,
+        /// The address it resolved to.
+        address: Address,
+    },
+    /// Resolution failed at `head`, or ENS is unavailable on this network.
+    Failed {
+        /// The name that failed to resolve.
+        name: EnsName,
+        /// The head at which resolution failed.
+        head: u64,
+        /// Why it has no address chibi can send to.
+        reason: String,
+    },
+}
+
+/// How [`Screen::Unlock`] was entered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnlockOrigin {
+    /// Started directly with `--keystore` or configured `keystore`: Esc quits and config is kept.
+    #[default]
+    Direct,
+    /// Picked from [`Screen::Existing`]: Esc returns to Existing and unlock records it in config.
+    Existing,
+    /// Redirected from [`Setup`] because a keystore already existed: Esc returns to Menu.
+    Kept,
 }
 
 /// The transfer form's input and the messages shown beside each field.
@@ -242,8 +332,6 @@ pub struct Form {
     pub fee_error: Option<String>,
     /// The token list, while it is open over the form.
     pub picker: Option<Picker>,
-    /// The name last asked for, the request that asked it, and its answer.
-    pub resolution: Option<(EnsName, RequestId, Resolution)>,
 }
 
 /// The token list opened from the token row.
@@ -300,20 +388,8 @@ impl Default for Form {
             to_error: None,
             fee_error: None,
             picker: None,
-            resolution: None,
         }
     }
-}
-
-/// The fee quote for the form at one head.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Estimate {
-    /// What was asked.
-    pub quote: Quote,
-    /// The head it was asked at.
-    pub head: u64,
-    /// The latest answer for this quote, `None` while the first is outstanding.
-    pub quoted: Option<Result<Quoted, String>>,
 }
 
 /// A transfer ready to sign, or refused on this network.
@@ -637,6 +713,10 @@ pub struct App {
     /// The password typed so far, in a buffer of [`PASSWORD_BYTES`] that is never
     /// reallocated and is wiped on unlock, on quit and on drop.
     pub password: SecretInput,
+    /// The keystore path currently being unlocked, if known, for dim display on Unlock.
+    pub keystore: Option<PathBuf>,
+    /// How [`Screen::Unlock`] was entered, controlling Esc navigation and config persistence.
+    pub unlock_origin: UnlockOrigin,
     /// Whether the keystore is being decrypted.
     pub unlocking: bool,
     /// Why the last unlock failed.
@@ -661,10 +741,10 @@ pub struct App {
     pub state_peers: usize,
     /// The transfer form.
     pub form: Form,
-    /// The fee estimate for the form's draft.
-    pub estimate: Option<Estimate>,
-    /// Whether an estimate is outstanding.
-    pub estimating: bool,
+    /// The debounced, generation-tagged fee quote state machine.
+    pub quote: QuoteState,
+    /// The debounced, generation-tagged ENS resolution state machine.
+    pub resolve: ResolveState,
     /// The transfer on the Review screen.
     pub review: Option<Review>,
     /// The latest transfer sent.
@@ -686,8 +766,8 @@ pub struct App {
     address_back: Screen,
     balances_asked: Option<(u64, usize)>,
     refreshing: bool,
-    resolve_head: u64,
-    last_request: RequestId,
+    last_quote: QuoteId,
+    last_resolve: ResolveId,
     excited_since: Option<Instant>,
     entered: Option<(Screen, Instant)>,
     serving: bool,
@@ -708,6 +788,8 @@ impl App {
             logs,
             history: None,
             password: SecretInput::with_capacity(PASSWORD_BYTES),
+            keystore: None,
+            unlock_origin: UnlockOrigin::Direct,
             unlocking: false,
             unlock_error: None,
             waiting: WaitCounts::default(),
@@ -719,8 +801,8 @@ impl App {
             head: 0,
             state_peers: 0,
             form: Form::default(),
-            estimate: None,
-            estimating: false,
+            quote: QuoteState::Idle,
+            resolve: ResolveState::Idle,
             review: None,
             sending: None,
             notice: None,
@@ -729,8 +811,8 @@ impl App {
             setup: Setup::new(),
             balances_asked: None,
             refreshing: false,
-            resolve_head: 0,
-            last_request: RequestId(0),
+            last_quote: QuoteId(0),
+            last_resolve: ResolveId(0),
             excited_since: None,
             serving: false,
             color_profile: ColorProfile::Ansi16,
@@ -741,11 +823,51 @@ impl App {
         }
     }
 
+    /// Advances the animation frame counter without running screen timers.
+    pub fn tick_frame(&mut self) {
+        self.frame += 1;
+    }
+
     /// Advances the animation, and leaves Excited once it has been up for [`EXCITED_FOR`]
     /// and the node is serving.
     pub fn tick(&mut self, now: Instant) {
-        self.frame += 1;
+        self.tick_frame();
         self.leave_excited(now);
+    }
+
+    /// Runs time-based transitions due at `now` (currently leaving Excited once [`EXCITED_FOR`]
+    /// has elapsed).
+    pub fn poll_timers(&mut self, now: Instant) {
+        self.leave_excited(now);
+    }
+
+    /// The earliest instant at which a pending debounce window or Excited timer expires.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let excited = if self.screen == Screen::Excited && self.serving {
+            self.excited_since.map(|since| since + EXCITED_FOR)
+        } else {
+            None
+        };
+        let resolve = if self.screen == Screen::Ready {
+            match self.resolve {
+                ResolveState::Debouncing { due, .. } => Some(due),
+                ResolveState::Idle
+                | ResolveState::InFlight { .. }
+                | ResolveState::Resolved { .. }
+                | ResolveState::Failed { .. } => None,
+            }
+        } else {
+            None
+        };
+        let quote = if self.screen == Screen::Ready {
+            match self.quote {
+                QuoteState::Debouncing { due, .. } => Some(due),
+                QuoteState::Idle | QuoteState::InFlight { .. } | QuoteState::Ready { .. } => None,
+            }
+        } else {
+            None
+        };
+        [excited, resolve, quote].into_iter().flatten().min()
     }
 
     /// Records `now` as when the screen up was entered, unless it is the screen last
@@ -804,18 +926,46 @@ impl App {
         }
     }
 
+    /// Records an inline unlock failure on [`Screen::Unlock`] without leaving the screen.
+    pub fn unlock_failed(&mut self, message: String) {
+        self.unlocking = false;
+        self.unlock_error = Some(message);
+    }
+
     /// The keystore decrypted to `address`, or did not.
     pub fn unlocked(&mut self, result: Result<Address, String>) {
-        self.unlocking = false;
         match result {
             Ok(address) => {
+                self.unlocking = false;
                 self.sender = Some(address);
                 self.unlock_error = None;
                 self.notice = None;
                 self.screen = Screen::Waiting;
             }
-            Err(reason) => self.unlock_error = Some(format!("{reason}, try again")),
+            Err(reason) => self.unlock_failed(format!("{reason}, try again")),
         }
+    }
+
+    /// Whether a successful unlock should persist the keystore path into the config file.
+    pub const fn should_record_keystore(&self) -> bool {
+        matches!(self.unlock_origin, UnlockOrigin::Existing)
+    }
+
+    /// An existing keystore unlocked as `address`, but could not be recorded in `config`.
+    pub fn unrecorded_keystore(
+        &mut self,
+        address: Address,
+        path: &Path,
+        config: &Path,
+        reason: &str,
+    ) {
+        self.notice = Some(format!(
+            "unlocked {}, but could not record {} in {}: {reason}. start with --keystore {} next time.",
+            address.to_checksum(None),
+            path.display(),
+            config.display(),
+            path.display()
+        ));
     }
 
     /// The run's watched addresses, in config order, each once.
@@ -965,6 +1115,9 @@ impl App {
     /// A keystore for `address` was already at `path`: it is kept, and unlocked as any other.
     pub fn kept(&mut self, address: Address, path: &Path) {
         self.setup.discard();
+        self.keystore = Some(path.to_owned());
+        self.unlock_origin = UnlockOrigin::Kept;
+        self.unlock_error = None;
         self.screen = Screen::Unlock;
         self.notice = Some(format!(
             "a keystore for {} is already at {} and was not overwritten; enter its password",
@@ -1034,8 +1187,16 @@ impl App {
     }
 
     /// The node's head and state peer count, read each tick once serving.
+    #[cfg(test)]
     pub fn health(&mut self, head: u64, state_peers: usize) {
-        if head > self.head {
+        self.health_at(head, state_peers, Instant::now());
+    }
+
+    /// [`App::health`] observed at `now`, flushing quote/ENS refreshes on head advance or
+    /// recovery from Paused.
+    pub fn health_at(&mut self, head: u64, state_peers: usize, now: Instant) {
+        let head_advanced = head > self.head;
+        if head_advanced {
             if let Some(sending) = self
                 .sending
                 .as_mut()
@@ -1045,6 +1206,7 @@ impl App {
             }
             self.head = head;
         }
+        let previous_screen = self.screen;
         self.state_peers = state_peers;
         match self.screen {
             Screen::Review if state_peers == 0 => {
@@ -1070,6 +1232,10 @@ impl App {
             | Screen::Review
             | Screen::Sending => {}
         }
+        if self.screen == Screen::Ready && (head_advanced || previous_screen != Screen::Ready) {
+            self.sync_resolve(now, Duration::ZERO);
+            self.sync_quote(now, Duration::ZERO);
+        }
     }
 
     /// The form, or the watched balances without a wallet, when a state peer is connected,
@@ -1085,8 +1251,17 @@ impl App {
     }
 
     /// The sender's balances at a new snapshot.
+    #[cfg(test)]
     pub fn balances(&mut self, balances: Balances) {
+        self.balances_at(balances, Instant::now());
+    }
+
+    /// [`App::balances`] observed at `now`, keeping [`App::quote`] in sync with balance bounds.
+    pub fn balances_at(&mut self, balances: Balances, now: Instant) {
         self.balances = balances;
+        if self.screen == Screen::Ready {
+            self.sync_quote(now, Duration::ZERO);
+        }
     }
 
     /// The node holds `held` of its `total` pinned keys, which are complete once `seeded`.
@@ -1116,11 +1291,17 @@ impl App {
 
     /// A refresh finished, with the balances of every address the snapshot holds. An
     /// address it does not hold keeps its last balances.
+    #[cfg(test)]
     pub fn refreshed(&mut self, balances: Vec<(Address, Balances)>) {
+        self.refreshed_at(balances, Instant::now());
+    }
+
+    /// [`App::refreshed`] observed at `now`.
+    pub fn refreshed_at(&mut self, balances: Vec<(Address, Balances)>, now: Instant) {
         self.refreshing = false;
         for (address, balances) in balances {
             if self.sender == Some(address) {
-                self.balances(balances.clone());
+                self.balances_at(balances.clone(), now);
             }
             if let Some((_, watched)) = self.watched.iter_mut().find(|(at, _)| *at == address) {
                 *watched = balances;
@@ -1128,106 +1309,349 @@ impl App {
         }
     }
 
-    /// The quote to ask when the form's quote or the head changed since the last one,
-    /// marking it asked. Only while the form is up.
-    pub fn estimate_request(&mut self) -> Option<Quote> {
+    /// Allocates the next generation id for fee quotes.
+    fn next_quote_id(&mut self) -> QuoteId {
+        self.last_quote = QuoteId(self.last_quote.0 + 1);
+        self.last_quote
+    }
+
+    /// Allocates the next generation id for ENS resolution.
+    fn next_resolve_id(&mut self) -> ResolveId {
+        self.last_resolve = ResolveId(self.last_resolve.0 + 1);
+        self.last_resolve
+    }
+
+    /// Synchronizes [`App::quote`] with the form's current [`App::valid_quote`].
+    ///
+    /// Transitions immediately to [`QuoteState::Idle`] when the form does not produce a valid
+    /// quote, preserves `previous` when refreshing the same quote across heads, and schedules
+    /// [`QuoteState::Debouncing`] with `delay` otherwise.
+    fn sync_quote(&mut self, now: Instant, delay: Duration) {
+        let Some(quote) = self.valid_quote() else {
+            self.quote = QuoteState::Idle;
+            return;
+        };
+        if self.screen != Screen::Ready {
+            return;
+        }
+        let current = std::mem::take(&mut self.quote);
+        self.quote = match current {
+            QuoteState::Ready {
+                id,
+                quote: same,
+                head,
+                result,
+            } if same == quote => {
+                if head == self.head {
+                    QuoteState::Ready {
+                        id,
+                        quote: same,
+                        head,
+                        result,
+                    }
+                } else {
+                    QuoteState::Debouncing {
+                        quote,
+                        due: now + delay,
+                        previous: Some(result),
+                    }
+                }
+            }
+            QuoteState::InFlight {
+                id,
+                quote: same,
+                head,
+                previous,
+            } if same == quote => {
+                if head == self.head {
+                    QuoteState::InFlight {
+                        id,
+                        quote: same,
+                        head,
+                        previous,
+                    }
+                } else {
+                    QuoteState::Debouncing {
+                        quote,
+                        due: now + delay,
+                        previous,
+                    }
+                }
+            }
+            QuoteState::Debouncing {
+                quote: same,
+                due,
+                previous,
+            } if same == quote => QuoteState::Debouncing {
+                quote,
+                due: if delay.is_zero() {
+                    due.min(now)
+                } else {
+                    now + delay
+                },
+                previous,
+            },
+            QuoteState::Idle
+            | QuoteState::Debouncing { .. }
+            | QuoteState::InFlight { .. }
+            | QuoteState::Ready { .. } => QuoteState::Debouncing {
+                quote,
+                due: now + delay,
+                previous: None,
+            },
+        };
+    }
+
+    /// Synchronizes [`App::resolve`] with the recipient field's current ENS name.
+    fn sync_resolve(&mut self, now: Instant, delay: Duration) {
+        let Ok(Recipient::Name(name)) = parse_recipient(self.form.to.as_str()) else {
+            self.resolve = ResolveState::Idle;
+            return;
+        };
+        if self.screen != Screen::Ready {
+            return;
+        }
+        if self.ens_resolver.is_none() {
+            self.resolve = ResolveState::Failed {
+                name,
+                head: self.head,
+                reason: self.ens_unavailable(),
+            };
+            return;
+        }
+        let current = std::mem::take(&mut self.resolve);
+        self.resolve = match current {
+            ResolveState::Resolved {
+                name: same,
+                address,
+            } if same == name => ResolveState::Resolved {
+                name: same,
+                address,
+            },
+            ResolveState::InFlight {
+                id,
+                name: same,
+                head,
+            } if same == name => ResolveState::InFlight {
+                id,
+                name: same,
+                head,
+            },
+            ResolveState::Failed {
+                name: same,
+                head,
+                reason,
+            } if same == name && head == self.head => ResolveState::Failed {
+                name: same,
+                head,
+                reason,
+            },
+            ResolveState::Debouncing { name: same, due } if same == name => {
+                ResolveState::Debouncing {
+                    name: same,
+                    due: if delay.is_zero() {
+                        due.min(now)
+                    } else {
+                        now + delay
+                    },
+                }
+            }
+            ResolveState::Idle
+            | ResolveState::Debouncing { .. }
+            | ResolveState::InFlight { .. }
+            | ResolveState::Resolved { .. }
+            | ResolveState::Failed { .. } => ResolveState::Debouncing {
+                name,
+                due: now + delay,
+            },
+        };
+    }
+
+    /// Whether the fee row should render `estimating...` (a valid quote is debouncing or in
+    /// flight with no prior answer to hold steady).
+    pub fn is_estimating(&self) -> bool {
+        matches!(
+            self.quote,
+            QuoteState::Debouncing { previous: None, .. }
+                | QuoteState::InFlight { previous: None, .. }
+        )
+    }
+
+    /// The quote to ask at `now` when the debounce window has elapsed or the head advanced,
+    /// marking it in flight under a fresh [`QuoteId`]. Only while the form is up.
+    pub fn estimate_request(&mut self, now: Instant) -> Option<(QuoteId, Quote)> {
         if self.screen != Screen::Ready {
             return None;
         }
-        let quote = self.quote()?;
-        match &mut self.estimate {
-            Some(estimate) if estimate.quote == quote => {
-                if estimate.head == self.head || self.estimating {
-                    return None;
-                }
-                estimate.head = self.head;
+        let Some(quote) = self.valid_quote() else {
+            self.quote = QuoteState::Idle;
+            return None;
+        };
+        match &self.quote {
+            QuoteState::Debouncing {
+                quote: same, due, ..
+            } if *same == quote && now < *due => return None,
+            QuoteState::InFlight {
+                quote: same, head, ..
             }
-            slot => {
-                *slot = Some(Estimate {
-                    quote,
-                    head: self.head,
-                    quoted: None,
-                });
-            }
+            | QuoteState::Ready {
+                quote: same, head, ..
+            } if *same == quote && *head == self.head => return None,
+            QuoteState::Idle
+            | QuoteState::Debouncing { .. }
+            | QuoteState::InFlight { .. }
+            | QuoteState::Ready { .. } => {}
         }
-        self.estimating = true;
-        Some(quote)
+        let previous = match std::mem::take(&mut self.quote) {
+            QuoteState::Debouncing {
+                quote: same,
+                previous,
+                ..
+            }
+            | QuoteState::InFlight {
+                quote: same,
+                previous,
+                ..
+            } if same == quote => previous,
+            QuoteState::Ready {
+                quote: same,
+                result,
+                ..
+            } if same == quote => Some(result),
+            QuoteState::Idle
+            | QuoteState::Debouncing { .. }
+            | QuoteState::InFlight { .. }
+            | QuoteState::Ready { .. } => None,
+        };
+        let id = self.next_quote_id();
+        self.quote = QuoteState::InFlight {
+            id,
+            quote,
+            head: self.head,
+            previous,
+        };
+        Some((id, quote))
     }
 
-    /// The quote asked at `head` answered.
-    pub fn estimated(&mut self, quote: Quote, head: u64, result: Result<Quoted, String>) {
-        self.estimating = false;
-        if let Some(estimate) = self
-            .estimate
-            .as_mut()
-            .filter(|e| e.quote == quote && e.head == head)
-        {
-            estimate.quoted = Some(result);
-            self.form.fee_error = None;
+    /// The quote asked under `id` answered; stale ids are ignored without disturbing the
+    /// active request.
+    pub fn estimated(&mut self, id: QuoteId, result: Result<Quoted, String>) {
+        let QuoteState::InFlight {
+            id: current,
+            quote,
+            head,
+            ..
+        } = &self.quote
+        else {
+            return;
+        };
+        if *current != id {
+            return;
         }
+        self.quote = QuoteState::Ready {
+            id,
+            quote: *quote,
+            head: *head,
+            result,
+        };
+        self.form.fee_error = None;
     }
 
-    /// The name in the recipient field to resolve, marking it asked under a fresh request id:
-    /// a name not asked yet, or one that failed at an earlier head. Only while the form is up.
-    pub fn resolve_request(&mut self) -> Option<(EnsName, RequestId)> {
+    /// The name in the recipient field to resolve at `now`, marking it in flight under a
+    /// fresh [`ResolveId`] once its debounce window elapses. Only while the form is up.
+    pub fn resolve_request(&mut self, now: Instant) -> Option<(ResolveId, EnsName)> {
         let Ok(Recipient::Name(name)) = parse_recipient(self.form.to.as_str()) else {
-            self.form.resolution = None;
+            self.resolve = ResolveState::Idle;
             return None;
         };
         if self.screen != Screen::Ready {
             return None;
         }
         if self.ens_resolver.is_none() {
-            self.form.resolution = Some((
+            self.resolve = ResolveState::Failed {
                 name,
-                self.last_request,
-                Resolution::Failed(self.ens_unavailable()),
-            ));
+                head: self.head,
+                reason: self.ens_unavailable(),
+            };
             return None;
         }
-        if let Some((asked, _, resolution)) = &self.form.resolution
-            && *asked == name
-        {
-            match resolution {
-                Resolution::Pending | Resolution::Resolved(_) => return None,
-                Resolution::Failed(_) if self.resolve_head == self.head => return None,
-                Resolution::Failed(_) => {}
+        match &self.resolve {
+            ResolveState::Debouncing { name: same, due } if *same == name && now < *due => {
+                return None;
             }
+            ResolveState::InFlight { name: same, .. }
+            | ResolveState::Resolved { name: same, .. }
+                if *same == name =>
+            {
+                return None;
+            }
+            ResolveState::Failed {
+                name: same, head, ..
+            } if *same == name && *head == self.head => return None,
+            ResolveState::Idle
+            | ResolveState::Debouncing { .. }
+            | ResolveState::InFlight { .. }
+            | ResolveState::Resolved { .. }
+            | ResolveState::Failed { .. } => {}
         }
-        self.last_request = RequestId(self.last_request.0 + 1);
-        self.form.resolution = Some((name.clone(), self.last_request, Resolution::Pending));
-        self.resolve_head = self.head;
-        Some((name, self.last_request))
+        let id = self.next_resolve_id();
+        self.resolve = ResolveState::InFlight {
+            id,
+            name: name.clone(),
+            head: self.head,
+        };
+        Some((id, name))
     }
 
-    /// The node answered request `id`; applied only while it is the latest request and the
-    /// recipient field still holds its name.
-    pub fn resolved(&mut self, id: RequestId, result: Result<Address, String>) {
-        let Ok(Recipient::Name(typed)) = parse_recipient(self.form.to.as_str()) else {
+    /// The node answered resolution `id` at `now`; applied only while it matches the active
+    /// in-flight request and the recipient field still holds its name.
+    pub fn resolved(&mut self, id: ResolveId, result: Result<Address, String>, now: Instant) {
+        let ResolveState::InFlight {
+            id: current,
+            name,
+            head,
+        } = &self.resolve
+        else {
             return;
         };
-        if let Some((asked, current, resolution)) = &mut self.form.resolution
-            && *current == id
-            && *asked == typed
-        {
-            *resolution = match result {
-                Ok(address) => Resolution::Resolved(address),
-                Err(reason) => Resolution::Failed(reason),
-            };
-            self.form.to_error = None;
+        if *current != id {
+            return;
         }
+        let (name, head) = (name.clone(), *head);
+        if !matches!(parse_recipient(self.form.to.as_str()), Ok(Recipient::Name(typed)) if typed == name)
+        {
+            self.resolve = ResolveState::Idle;
+            self.sync_quote(now, Duration::ZERO);
+            return;
+        }
+        self.resolve = match result {
+            Ok(address) => ResolveState::Resolved { name, address },
+            Err(reason) => ResolveState::Failed { name, head, reason },
+        };
+        self.form.to_error = None;
+        self.sync_quote(now, Duration::ZERO);
     }
 
-    /// The answer for the name in the recipient field, if one was asked.
-    pub fn resolution(&self) -> Option<&Resolution> {
+    /// The resolution state for the name currently in the recipient field.
+    pub fn resolution(&self) -> &ResolveState {
         let Ok(Recipient::Name(name)) = parse_recipient(self.form.to.as_str()) else {
-            return None;
+            return &ResolveState::Idle;
         };
-        self.form
-            .resolution
-            .as_ref()
-            .filter(|(asked, _, _)| *asked == name)
-            .map(|(_, _, resolution)| resolution)
+        match &self.resolve {
+            ResolveState::Debouncing { name: same, .. }
+            | ResolveState::InFlight { name: same, .. }
+            | ResolveState::Resolved { name: same, .. }
+            | ResolveState::Failed { name: same, .. }
+                if *same == name =>
+            {
+                &self.resolve
+            }
+            ResolveState::Idle
+            | ResolveState::Debouncing { .. }
+            | ResolveState::InFlight { .. }
+            | ResolveState::Resolved { .. }
+            | ResolveState::Failed { .. } => &ResolveState::Idle,
+        }
     }
 
     /// Why an ENS name cannot be resolved on this network.
@@ -1244,9 +1668,11 @@ impl App {
                     return Err(self.ens_unavailable());
                 }
                 match self.resolution() {
-                    Some(Resolution::Resolved(address)) => Ok(*address),
-                    Some(Resolution::Failed(reason)) => Err(reason.clone()),
-                    Some(Resolution::Pending) | None => {
+                    ResolveState::Resolved { address, .. } => Ok(*address),
+                    ResolveState::Failed { reason, .. } => Err(reason.clone()),
+                    ResolveState::Idle
+                    | ResolveState::Debouncing { .. }
+                    | ResolveState::InFlight { .. } => {
                         Err(format!("waiting for {name} to resolve"))
                     }
                 }
@@ -1329,13 +1755,31 @@ impl App {
         }
     }
 
-    /// The answer for the form's current quote.
+    /// The answer for the form's current quote, preserving the prior head's answer while
+    /// refreshing across heads.
     pub fn quoted(&self) -> Option<&Result<Quoted, String>> {
-        let quote = self.quote()?;
-        self.estimate
-            .as_ref()
-            .filter(|estimate| estimate.quote == quote)
-            .and_then(|estimate| estimate.quoted.as_ref())
+        let quote = self.valid_quote()?;
+        match &self.quote {
+            QuoteState::Ready {
+                quote: same,
+                result,
+                ..
+            } if *same == quote => Some(result),
+            QuoteState::Debouncing {
+                quote: same,
+                previous,
+                ..
+            }
+            | QuoteState::InFlight {
+                quote: same,
+                previous,
+                ..
+            } if *same == quote => previous.as_ref(),
+            QuoteState::Idle
+            | QuoteState::Debouncing { .. }
+            | QuoteState::InFlight { .. }
+            | QuoteState::Ready { .. } => None,
+        }
     }
 
     /// The fee answered for the form's current quote.
@@ -1359,7 +1803,13 @@ impl App {
     }
 
     /// Handles one key press.
+    #[cfg(test)]
     pub fn key(&mut self, key: KeyEvent) -> Option<Action> {
+        self.key_at(key, Instant::now())
+    }
+
+    /// Handles one key press at `now`, scheduling or flushing debounce windows accordingly.
+    pub fn key_at(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
         let ctrl_c =
             key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
         let tab = key.code == KeyCode::Tab;
@@ -1378,7 +1828,7 @@ impl App {
         self.quit_armed = false;
         let key = key?;
         if picking {
-            self.picker_key(key);
+            self.picker_key(key, now);
             return None;
         }
         if !typing && key == Key::Char('l') {
@@ -1402,10 +1852,10 @@ impl App {
         }
         match self.screen {
             Screen::Ready => {
-                self.form_key(key);
+                self.form_key(key, now);
                 None
             }
-            Screen::Review => self.review_key(key),
+            Screen::Review => self.review_key(key, now),
             Screen::Sending => {
                 self.sending_key(key);
                 None
@@ -1428,8 +1878,9 @@ impl App {
         }
     }
 
-    /// Handles bracketed paste text on the active text or secret input.
-    pub fn paste(&mut self, text: &str, _now: Instant) {
+    /// Handles bracketed paste text on the active text or secret input, flushing quotes and
+    /// ENS resolution immediately.
+    pub fn paste(&mut self, text: &str, now: Instant) {
         match self.screen {
             Screen::Unlock if !self.unlocking => {
                 self.password.paste(text, false);
@@ -1473,11 +1924,14 @@ impl App {
                     Field::Amount => {
                         if self.form.amount.paste(text, is_amount_char) {
                             self.form.amount_error = None;
+                            self.sync_quote(now, Duration::ZERO);
                         }
                     }
                     Field::To => {
                         if self.form.to.paste(text, |_| true) {
                             self.form.to_error = None;
+                            self.sync_resolve(now, Duration::ZERO);
+                            self.sync_quote(now, Duration::ZERO);
                         }
                     }
                     Field::Token => {}
@@ -1530,12 +1984,29 @@ impl App {
     }
 
     fn unlock_key(&mut self, key: Option<Key>, ctrl_c: bool, tab: bool) -> Option<Action> {
-        if ctrl_c || key == Some(Key::Esc) {
+        if ctrl_c {
             self.password.clear();
             return Some(Action::Quit);
         }
         if self.unlocking {
             return None;
+        }
+        if key == Some(Key::Esc) {
+            self.password.clear();
+            self.unlock_error = None;
+            match self.unlock_origin {
+                UnlockOrigin::Direct => return Some(Action::Quit),
+                UnlockOrigin::Existing => {
+                    self.notice = None;
+                    self.screen = Screen::Existing;
+                    return None;
+                }
+                UnlockOrigin::Kept => {
+                    self.notice = None;
+                    self.screen = Screen::Menu;
+                    return None;
+                }
+            }
         }
         if tab {
             return self.watch();
@@ -1548,18 +2019,24 @@ impl App {
         if self.password.is_empty() {
             return None;
         }
+        self.unlock_error = None;
         self.unlocking = true;
         Some(Action::Unlock)
     }
 
     fn setup_key(&mut self, key: Option<Key>, ctrl_c: bool) -> Option<Action> {
-        if ctrl_c || self.screen == Screen::Menu && key == Some(Key::Esc) {
+        if ctrl_c {
             self.setup.discard();
             self.password.clear();
             return Some(Action::Quit);
         }
         if self.setup.saving {
             return None;
+        }
+        if self.screen == Screen::Menu && key == Some(Key::Esc) {
+            self.setup.discard();
+            self.password.clear();
+            return Some(Action::Quit);
         }
         let key = key?;
         if key == Key::Esc {
@@ -1723,6 +2200,9 @@ impl App {
         match self.keystore_path() {
             Ok(path) => {
                 self.setup.discard();
+                self.keystore = Some(path.clone());
+                self.unlock_origin = UnlockOrigin::Existing;
+                self.unlock_error = None;
                 self.screen = Screen::Unlock;
                 Some(Action::Open(path))
             }
@@ -1827,7 +2307,7 @@ impl App {
         Some(Action::Quit)
     }
 
-    fn form_key(&mut self, key: Key) {
+    fn form_key(&mut self, key: Key, now: Instant) {
         const FIELDS: [Field; 3] = [Field::Token, Field::Amount, Field::To];
         let at = FIELDS
             .iter()
@@ -1848,6 +2328,7 @@ impl App {
                     assets.len() - 1
                 };
                 self.form.choose(assets[(at + step) % assets.len()]);
+                self.sync_quote(now, Duration::ZERO);
             }
             Key::Char(_)
             | Key::Backspace
@@ -1864,11 +2345,14 @@ impl App {
                 Field::Amount => {
                     if edit_text(&mut self.form.amount, key, is_amount_char) {
                         self.form.amount_error = None;
+                        self.sync_quote(now, QUOTE_DEBOUNCE);
                     }
                 }
                 Field::To => {
                     if edit_text(&mut self.form.to, key, |c| !c.is_control()) {
                         self.form.to_error = None;
+                        self.sync_resolve(now, RESOLVE_DEBOUNCE);
+                        self.sync_quote(now, QUOTE_DEBOUNCE);
                     }
                 }
                 Field::Token => {}
@@ -1879,13 +2363,13 @@ impl App {
                     highlighted: self.form.asset,
                 });
             }
-            Key::Enter => self.submit(),
+            Key::Enter => self.submit_at(now),
             Key::Esc => {}
         }
     }
 
     /// A key while the token list is open: every printable character edits the filter.
-    fn picker_key(&mut self, key: Key) {
+    fn picker_key(&mut self, key: Key, now: Instant) {
         let assets = self.assets();
         let Some(picker) = self.form.picker.as_mut() else {
             return;
@@ -1923,13 +2407,14 @@ impl App {
                     self.form.picker = None;
                     self.form.choose(asset);
                     self.form.field = Field::Amount;
+                    self.sync_quote(now, Duration::ZERO);
                 }
             }
             Key::Esc => self.form.picker = None,
         }
     }
 
-    fn review_key(&mut self, key: Key) -> Option<Action> {
+    fn review_key(&mut self, key: Key, now: Instant) -> Option<Action> {
         match key {
             Key::Char('y' | 'Y') => {
                 let review = self.review.take_if(|review| review.refused.is_none())?;
@@ -1946,6 +2431,10 @@ impl App {
             Key::Char('n' | 'N') | Key::Esc => {
                 self.review = None;
                 self.screen = self.form_screen();
+                if self.screen == Screen::Ready {
+                    self.sync_resolve(now, Duration::ZERO);
+                    self.sync_quote(now, Duration::ZERO);
+                }
                 None
             }
             Key::Char(_)
@@ -1976,15 +2465,19 @@ impl App {
         if sending.state == SendState::Succeeded {
             self.form.amount.clear();
             self.form.to.clear();
+            self.quote = QuoteState::Idle;
+            self.resolve = ResolveState::Idle;
         }
         self.screen = self.form_screen();
     }
 
-    /// Checks every field; on success shows Review with the quoted draft and fee. The fee is
-    /// only judged once the other fields make a quote to ask.
-    fn submit(&mut self) {
+    /// Checks every field; on success shows Review with the quoted draft and fee. Flushes
+    /// pending debounce timers immediately so Enter never waits for typing debounce.
+    fn submit_at(&mut self, now: Instant) {
+        self.sync_resolve(now, Duration::ZERO);
+        self.sync_quote(now, Duration::ZERO);
         let to = self.recipient();
-        let quoted = self.quote().map(|_| match self.quoted() {
+        let quoted = self.valid_quote().map(|_| match self.quoted() {
             Some(Ok(quoted)) => Ok(*quoted),
             Some(Err(reason)) => Err(reason.clone()),
             None => Err("waiting for the fee estimate".to_owned()),
@@ -1995,7 +2488,7 @@ impl App {
             .map(|quoted| &quoted.fee);
         let amount = match self.amount() {
             Ok(Amount::Exact(amount)) => self.check_amount(amount, known_fee),
-            Ok(Amount::Max) => self.check_max(),
+            Ok(Amount::Max) => self.check_max(known_fee),
             Err(reason) => Err(reason),
         };
         self.form.to_error = to.as_ref().err().cloned();
@@ -2039,8 +2532,24 @@ impl App {
             })
     }
 
-    /// An exact amount checked against the balance, and for ETH against the balance less the
-    /// max fee.
+    /// Checks that the sender's ETH balance is proven and covers `fee` for an ERC-20 transfer.
+    fn check_token_gas(&self, fee: &Fee) -> Result<(), String> {
+        let eth = self
+            .balances
+            .eth
+            .ok_or_else(|| "your ETH balance for gas is not proven yet".to_owned())?;
+        if eth < fee.max_cost() {
+            return Err(format!(
+                "your ETH balance of {} does not cover the max fee {}",
+                show(eth, Asset::Eth),
+                show(fee.max_cost(), Asset::Eth)
+            ));
+        }
+        Ok(())
+    }
+
+    /// An exact amount checked against the balance, for ETH against the balance less the
+    /// max fee, and for tokens against the ETH balance covering the max fee.
     fn check_amount(&self, amount: U256, fee: Option<&Fee>) -> Result<(), String> {
         let asset = self.form.asset;
         if amount.is_zero() {
@@ -2055,48 +2564,65 @@ impl App {
                 show(balance, asset)
             ));
         }
-        if let (Asset::Eth, Some(fee)) = (asset, fee)
-            && amount + fee.max_cost() > balance
-        {
-            return Err(format!(
-                "the amount plus the max fee {} is more than your balance of {}",
-                show(fee.max_cost(), Asset::Eth),
-                show(balance, Asset::Eth)
-            ));
+        match (asset, fee) {
+            (Asset::Eth, Some(fee)) if amount.saturating_add(fee.max_cost()) > balance => {
+                Err(format!(
+                    "the amount plus the max fee {} is more than your balance of {}",
+                    show(fee.max_cost(), Asset::Eth),
+                    show(balance, Asset::Eth)
+                ))
+            }
+            (Asset::Token(_), Some(fee)) => self.check_token_gas(fee),
+            (Asset::Eth | Asset::Token(_), Some(_) | None) => Ok(()),
         }
-        Ok(())
     }
 
-    /// `max` needs a proven balance, and a token one held. Whether the ETH balance covers its
-    /// fee is the quote's to answer.
-    fn check_max(&self) -> Result<(), String> {
+    /// `max` needs a proven nonzero balance; for ERC-20 tokens, ETH must also cover `fee`.
+    fn check_max(&self, fee: Option<&Fee>) -> Result<(), String> {
         let asset = self.form.asset;
         let balance = self
             .balance(asset)
             .ok_or_else(|| "the balance is not proven yet".to_owned())?;
-        match asset {
-            Asset::Token(_) if balance.is_zero() => Err(format!("you hold no {}", asset.symbol())),
-            Asset::Eth | Asset::Token(_) => Ok(()),
+        if balance.is_zero() {
+            return Err(format!("you hold no {}", asset.symbol()));
+        }
+        match (asset, fee) {
+            (Asset::Token(_), Some(fee)) => self.check_token_gas(fee),
+            (Asset::Eth | Asset::Token(_), Some(_) | None) => Ok(()),
         }
     }
 
-    /// What the fee is quoted for: the form's draft, `max` of a token as its balance, and
-    /// `max` ETH as the balance less the fee of sending it.
-    fn quote(&self) -> Option<Quote> {
+    /// The valid fee quote for the form's current inputs, or `None` when the recipient is
+    /// empty/invalid/unresolved, the amount is empty/invalid/zero/over-balance, or the
+    /// asset's balance is unproven.
+    fn valid_quote(&self) -> Option<Quote> {
         let to = self.recipient().ok()?;
         let asset = self.form.asset;
-        Some(match (self.amount().ok()?, asset) {
-            (Amount::Exact(amount), _) => Quote::Exact(Draft { asset, to, amount }),
-            (Amount::Max, Asset::Eth) => Quote::MaxEth {
-                to,
-                balance: self.balance(asset)?,
-            },
-            (Amount::Max, Asset::Token(_)) => Quote::Exact(Draft {
-                asset,
-                to,
-                amount: self.balance(asset)?,
-            }),
-        })
+        let balance = self.balance(asset)?;
+        match (self.amount().ok()?, asset) {
+            (Amount::Exact(amount), _) => {
+                if amount.is_zero() || amount > balance {
+                    return None;
+                }
+                Some(Quote::Exact(Draft { asset, to, amount }))
+            }
+            (Amount::Max, Asset::Eth) => {
+                if balance.is_zero() {
+                    return None;
+                }
+                Some(Quote::MaxEth { to, balance })
+            }
+            (Amount::Max, Asset::Token(_)) => {
+                if balance.is_zero() {
+                    return None;
+                }
+                Some(Quote::Exact(Draft {
+                    asset,
+                    to,
+                    amount: balance,
+                }))
+            }
+        }
     }
 }
 
@@ -2381,11 +2907,13 @@ mod tests {
     /// Fills the form, answers its quote with `fee` as a node whose fee does not depend on the
     /// amount, and presses Enter.
     fn submit(app: &mut App, amount: &str, to: &str, fee: Result<Fee, String>) {
+        let now = Instant::now();
         app.form.field = Field::Amount;
         typed(app, amount);
         app.form.field = Field::To;
         typed(app, to);
-        if let Some(quote) = app.estimate_request() {
+        let ready_at = now + QUOTE_DEBOUNCE.max(RESOLVE_DEBOUNCE);
+        if let Some((id, quote)) = app.estimate_request(ready_at) {
             let quoted = fee.map(|fee| Quoted {
                 draft: match quote {
                     Quote::Exact(draft) => draft,
@@ -2397,7 +2925,7 @@ mod tests {
                 },
                 fee,
             });
-            app.estimated(quote, app.head, quoted);
+            app.estimated(id, quoted);
         }
         press(app, KeyCode::Enter);
     }
@@ -2707,7 +3235,7 @@ mod tests {
         assert_eq!(app.screen, Screen::Paused);
         assert_eq!(press(&mut app, KeyCode::Enter), None);
         assert_eq!(app.screen, Screen::Paused);
-        assert_eq!(app.estimate_request(), None);
+        assert_eq!(app.estimate_request(Instant::now() + QUOTE_DEBOUNCE), None);
         app.health(102, 2);
         assert_eq!(
             (app.screen, app.form.amount.as_str()),
@@ -2794,17 +3322,22 @@ mod tests {
     #[test]
     fn hoodi_refuses_an_ens_recipient_without_asking_the_node() {
         let mut app = ready(Network::Hoodi);
+        let now = Instant::now();
         typed(&mut app, "1");
         press(&mut app, KeyCode::Down);
         typed(&mut app, "alice.eth");
-        assert_eq!(app.resolve_request(), None);
+        assert_eq!(app.resolve_request(now + RESOLVE_DEBOUNCE), None);
         assert_eq!(
             app.resolution(),
-            Some(&Resolution::Failed(
-                "ENS is not deployed on hoodi".to_owned()
-            ))
+            &ResolveState::Failed {
+                name: name("alice.eth"),
+                head: 100,
+                reason: "ENS is not deployed on hoodi".to_owned(),
+            }
         );
-        assert_eq!(app.estimate_request(), None);
+        assert_eq!(app.quote, QuoteState::Idle);
+        assert!(!app.is_estimating());
+        assert_eq!(app.estimate_request(now + QUOTE_DEBOUNCE), None);
         press(&mut app, KeyCode::Enter);
         assert_eq!(
             (app.screen, errors(&app)),
@@ -2814,7 +3347,7 @@ mod tests {
             )
         );
         app.health(101, 1);
-        assert_eq!(app.resolve_request(), None);
+        assert_eq!(app.resolve_request(now + RESOLVE_DEBOUNCE), None);
 
         let mut direct = ready(Network::Hoodi);
         submit(&mut direct, "1", "alice.eth", Ok(FEE));
@@ -3009,26 +3542,48 @@ mod tests {
     #[test]
     fn a_typed_name_is_resolved_once_and_a_stale_answer_is_ignored() {
         let mut app = ready(Network::Sepolia);
-        typed(&mut app, "1");
-        press(&mut app, KeyCode::Down);
-        typed(&mut app, "alice.eth");
-        let (alice, alice_id) = app.resolve_request().unwrap();
+        let t0 = Instant::now();
+        app.key_at(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), t0);
+        app.key_at(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), t0);
+        for c in "alice.eth".chars() {
+            app.key_at(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), t0);
+        }
+        assert_eq!(app.resolve_request(t0), None);
+        let t1 = t0 + RESOLVE_DEBOUNCE;
+        let (alice_id, alice) = app.resolve_request(t1).unwrap();
         assert_eq!(alice, name("alice.eth"));
-        assert_eq!(app.resolve_request(), None);
-        assert_eq!(app.resolution(), Some(&Resolution::Pending));
+        assert_eq!(app.resolve_request(t1), None);
+        assert_eq!(
+            app.resolution(),
+            &ResolveState::InFlight {
+                id: alice_id,
+                name: name("alice.eth"),
+                head: 100,
+            }
+        );
 
         for _ in 0.."alice.eth".len() {
-            press(&mut app, KeyCode::Backspace);
+            app.key_at(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), t1);
         }
-        typed(&mut app, "WeiHan.eth");
-        let (weihan, weihan_id) = app.resolve_request().unwrap();
+        for c in "WeiHan.eth".chars() {
+            app.key_at(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), t1);
+        }
+        let t2 = t1 + RESOLVE_DEBOUNCE;
+        let (weihan_id, weihan) = app.resolve_request(t2).unwrap();
         assert_eq!(weihan, name("weihan.eth"));
-        assert_eq!(app.resolve_request(), None);
-        app.resolved(alice_id, Ok(BOB.parse().unwrap()));
-        assert_eq!(app.resolution(), Some(&Resolution::Pending));
-        assert_eq!(app.estimate_request(), None);
+        assert_eq!(app.resolve_request(t2), None);
+        app.resolved(alice_id, Ok(BOB.parse().unwrap()), t2);
+        assert_eq!(
+            app.resolution(),
+            &ResolveState::InFlight {
+                id: weihan_id,
+                name: name("weihan.eth"),
+                head: 100,
+            }
+        );
+        assert_eq!(app.estimate_request(t2 + QUOTE_DEBOUNCE), None);
 
-        press(&mut app, KeyCode::Enter);
+        app.key_at(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), t2);
         assert_eq!(
             (app.screen, errors(&app)),
             (
@@ -3037,25 +3592,28 @@ mod tests {
             )
         );
 
-        app.resolved(weihan_id, Ok(WEIHAN));
-        assert_eq!(app.resolution(), Some(&Resolution::Resolved(WEIHAN)));
+        app.resolved(weihan_id, Ok(WEIHAN), t2);
+        assert_eq!(
+            app.resolution(),
+            &ResolveState::Resolved {
+                name: name("weihan.eth"),
+                address: WEIHAN,
+            }
+        );
         assert_eq!(errors(&app), [None, None, None]);
-        assert_eq!(app.resolve_request(), None);
-        app.health(101, 1);
-        assert_eq!(app.resolve_request(), None);
+        assert_eq!(app.resolve_request(t2), None);
+        app.health_at(101, 1, t2);
+        assert_eq!(app.resolve_request(t2), None);
         let draft = Draft {
             asset: Asset::Eth,
             to: WEIHAN,
             amount: eth(1_000),
         };
-        assert_eq!(app.estimate_request(), Some(Quote::Exact(draft)));
-        app.estimated(
-            Quote::Exact(draft),
-            app.head,
-            Ok(Quoted { draft, fee: FEE }),
-        );
+        let (quote_id, quote) = app.estimate_request(t2).unwrap();
+        assert_eq!(quote, Quote::Exact(draft));
+        app.estimated(quote_id, Ok(Quoted { draft, fee: FEE }));
 
-        press(&mut app, KeyCode::Enter);
+        app.key_at(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), t2);
         assert_eq!(app.screen, Screen::Review);
         assert_eq!(
             app.review,
@@ -3075,20 +3633,26 @@ mod tests {
     #[test]
     fn a_failed_name_says_why_and_is_asked_again_at_the_next_head() {
         let mut app = ready(Network::Sepolia);
-        typed(&mut app, "1");
-        press(&mut app, KeyCode::Down);
-        typed(&mut app, "nobody.eth");
-        let (nobody, id) = app.resolve_request().unwrap();
+        let t0 = Instant::now();
+        app.key_at(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), t0);
+        app.key_at(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), t0);
+        for c in "nobody.eth".chars() {
+            app.key_at(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), t0);
+        }
+        let t1 = t0 + RESOLVE_DEBOUNCE;
+        let (id, nobody) = app.resolve_request(t1).unwrap();
         assert_eq!(nobody, name("nobody.eth"));
-        app.resolved(id, Err("nobody.eth is not registered".to_owned()));
+        app.resolved(id, Err("nobody.eth is not registered".to_owned()), t1);
         assert_eq!(
             app.resolution(),
-            Some(&Resolution::Failed(
-                "nobody.eth is not registered".to_owned()
-            ))
+            &ResolveState::Failed {
+                name: name("nobody.eth"),
+                head: 100,
+                reason: "nobody.eth is not registered".to_owned(),
+            }
         );
-        assert_eq!(app.resolve_request(), None);
-        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.resolve_request(t1), None);
+        app.key_at(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), t1);
         assert_eq!(
             (app.screen, errors(&app)),
             (
@@ -3096,46 +3660,62 @@ mod tests {
                 [None, Some("nobody.eth is not registered"), None]
             )
         );
-        app.health(101, 1);
-        let (nobody, id) = app.resolve_request().unwrap();
+        app.health_at(101, 1, t1);
+        let (id, nobody) = app.resolve_request(t1).unwrap();
         assert_eq!(nobody, name("nobody.eth"));
 
-        typed(&mut app, "x");
-        app.resolved(id, Ok(WEIHAN));
-        assert_eq!(app.resolution(), None);
+        app.key_at(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), t1);
+        app.resolved(id, Ok(WEIHAN), t1);
+        assert!(matches!(app.resolution(), ResolveState::Debouncing { .. }));
         for _ in 0.."nobody.ethx".len() {
-            press(&mut app, KeyCode::Backspace);
+            app.key_at(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), t1);
         }
-        typed(&mut app, BOB);
-        assert_eq!(app.resolve_request(), None);
-        assert_eq!(app.form.resolution, None);
+        app.paste(BOB, t1);
+        assert_eq!(app.resolve_request(t1), None);
+        assert_eq!(app.resolve, ResolveState::Idle);
     }
 
     #[test]
     fn an_older_answer_for_a_name_typed_again_is_ignored() {
         let mut app = ready(Network::Sepolia);
-        typed(&mut app, "1");
-        press(&mut app, KeyCode::Down);
-        typed(&mut app, "weihan.eth");
-        let (_, older) = app.resolve_request().unwrap();
-        press(&mut app, KeyCode::Backspace);
-        assert!(app.resolve_request().is_some());
-        typed(&mut app, "h");
-        let (weihan, newer) = app.resolve_request().unwrap();
+        let t0 = Instant::now();
+        app.key_at(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), t0);
+        app.key_at(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), t0);
+        for c in "weihan.eth".chars() {
+            app.key_at(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), t0);
+        }
+        let t1 = t0 + RESOLVE_DEBOUNCE;
+        let (older, _) = app.resolve_request(t1).unwrap();
+        app.key_at(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), t1);
+        let t2 = t1 + RESOLVE_DEBOUNCE;
+        assert!(app.resolve_request(t2).is_some());
+        app.key_at(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE), t2);
+        let t3 = t2 + RESOLVE_DEBOUNCE;
+        let (newer, weihan) = app.resolve_request(t3).unwrap();
         assert_eq!(weihan, name("weihan.eth"));
-        app.resolved(newer, Ok(WEIHAN));
-        app.resolved(older, Ok(BOB.parse().unwrap()));
-        assert_eq!(app.resolution(), Some(&Resolution::Resolved(WEIHAN)));
+        app.resolved(newer, Ok(WEIHAN), t3);
+        app.resolved(older, Ok(BOB.parse().unwrap()), t3);
+        assert_eq!(
+            app.resolution(),
+            &ResolveState::Resolved {
+                name: name("weihan.eth"),
+                address: WEIHAN,
+            }
+        );
     }
 
     #[test]
     fn a_name_resolved_to_a_token_contract_warns() {
         let mut app = ready(Network::Sepolia);
+        let t0 = Instant::now();
         app.form.asset = Asset::Token(TKN);
         app.form.field = Field::To;
-        typed(&mut app, "token.eth");
-        let (_, id) = app.resolve_request().unwrap();
-        app.resolved(id, Ok(TOKEN));
+        for c in "token.eth".chars() {
+            app.key_at(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), t0);
+        }
+        let t1 = t0 + RESOLVE_DEBOUNCE;
+        let (id, _) = app.resolve_request(t1).unwrap();
+        app.resolved(id, Ok(TOKEN), t1);
         assert_eq!(
             app.to_warning().as_deref(),
             Some("this is the TKN contract itself; tokens sent to it are usually lost")
@@ -3163,19 +3743,23 @@ mod tests {
     #[test]
     fn ctrl_w_on_the_to_field_clears_the_name_its_error_and_its_resolution() {
         let mut app = ready(Network::Sepolia);
+        let t0 = Instant::now();
         app.form.field = Field::To;
-        typed(&mut app, "nobody.eth");
-        let (_, id) = app.resolve_request().unwrap();
-        app.resolved(id, Err("nobody.eth is not registered".to_owned()));
-        press(&mut app, KeyCode::Enter);
+        for c in "nobody.eth".chars() {
+            app.key_at(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), t0);
+        }
+        let t1 = t0 + RESOLVE_DEBOUNCE;
+        let (id, _) = app.resolve_request(t1).unwrap();
+        app.resolved(id, Err("nobody.eth is not registered".to_owned()), t1);
+        app.key_at(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), t1);
         assert_eq!(errors(&app)[1], Some("nobody.eth is not registered"));
-        assert_eq!(app.key(ctrl('w')), None);
+        assert_eq!(app.key_at(ctrl('w'), t1), None);
         assert_eq!(
             (app.form.to.as_str(), errors(&app)[1], app.resolution()),
-            ("", None, None)
+            ("", None, &ResolveState::Idle)
         );
-        assert_eq!(app.resolve_request(), None);
-        assert_eq!(app.form.resolution, None);
+        assert_eq!(app.resolve_request(t1), None);
+        assert_eq!(app.resolve, ResolveState::Idle);
 
         typed(&mut app, BOB);
         press(&mut app, KeyCode::Enter);
@@ -4237,9 +4821,9 @@ mod tests {
         }
         app.form.amount.set("1");
         app.form.to.set("weihan.eth");
-        assert_eq!(app.resolve_request(), None);
+        assert_eq!(app.resolve_request(Instant::now() + RESOLVE_DEBOUNCE), None);
         app.form.to.set(BOB);
-        assert_eq!(app.estimate_request(), None);
+        assert_eq!(app.estimate_request(Instant::now() + QUOTE_DEBOUNCE), None);
         assert_eq!(app.screen, Screen::Watching);
     }
 
@@ -4763,5 +5347,256 @@ mod tests {
         press(&mut hist, KeyCode::Char('h'));
         hist.paste("123", now);
         assert_eq!(hist.form.amount.as_str(), "");
+    }
+
+    #[test]
+    fn erc20_transfer_refuses_when_eth_balance_cannot_cover_max_fee_or_is_unproven() {
+        let mut app = ready(Network::Sepolia);
+        app.form.asset = Asset::Token(TKN);
+        app.balances(Balances {
+            eth: Some(U256::from(1_000)),
+            tokens: vec![(TKN, U256::from(1_500_000))],
+            name: None,
+        });
+        submit(&mut app, "1", BOB, Ok(FEE));
+        assert_eq!(app.screen, Screen::Ready);
+        assert_eq!(
+            errors(&app),
+            [
+                Some(
+                    "your ETH balance of 0.000000000000001 ETH does not cover the max fee 0.00005775 ETH"
+                ),
+                None,
+                None
+            ]
+        );
+
+        let mut max_app = ready(Network::Sepolia);
+        max_app.form.asset = Asset::Token(TKN);
+        max_app.balances(Balances {
+            eth: Some(U256::from(1_000)),
+            tokens: vec![(TKN, U256::from(1_500_000))],
+            name: None,
+        });
+        submit(&mut max_app, "max", BOB, Ok(FEE));
+        assert_eq!(max_app.screen, Screen::Ready);
+        assert_eq!(
+            errors(&max_app),
+            [
+                Some(
+                    "your ETH balance of 0.000000000000001 ETH does not cover the max fee 0.00005775 ETH"
+                ),
+                None,
+                None
+            ]
+        );
+
+        let mut unproven = ready(Network::Sepolia);
+        unproven.form.asset = Asset::Token(TKN);
+        unproven.balances(Balances {
+            eth: None,
+            tokens: vec![(TKN, U256::from(1_500_000))],
+            name: None,
+        });
+        submit(&mut unproven, "1", BOB, Ok(FEE));
+        assert_eq!(unproven.screen, Screen::Ready);
+        assert_eq!(
+            errors(&unproven),
+            [
+                Some("your ETH balance for gas is not proven yet"),
+                None,
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn esc_on_unlock_returns_to_existing_when_opened_via_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("key.json");
+        std::fs::write(&key, "{}").unwrap();
+        let mut app = setting_up(Some(dir.path().to_owned()));
+        app.setup.choice = Choice::Existing;
+        press(&mut app, KeyCode::Enter);
+        typed(&mut app, "~/key.json");
+        assert_eq!(press(&mut app, KeyCode::Enter), Some(Action::Open(key)));
+        assert_eq!(app.screen, Screen::Unlock);
+        assert_eq!(press(&mut app, KeyCode::Esc), None);
+        assert_eq!(app.screen, Screen::Existing);
+    }
+
+    #[test]
+    fn rapid_typing_debounces_quotes_and_ens_and_drops_stale_completions() {
+        let mut app = ready(Network::Sepolia);
+        let t0 = Instant::now();
+        app.form.field = Field::To;
+        app.paste(BOB, t0);
+        app.form.field = Field::Amount;
+        app.key_at(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), t0);
+        assert_eq!(app.next_deadline(), Some(t0 + QUOTE_DEBOUNCE));
+        assert!(app.is_estimating());
+        assert_eq!(app.estimate_request(t0 + Duration::from_millis(249)), None);
+
+        let t1 = t0 + Duration::from_millis(100);
+        app.key_at(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE), t1);
+        app.key_at(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE), t1);
+        assert_eq!(app.next_deadline(), Some(t1 + QUOTE_DEBOUNCE));
+        assert_eq!(app.estimate_request(t0 + QUOTE_DEBOUNCE), None);
+
+        let t2 = t1 + QUOTE_DEBOUNCE;
+        let (first_id, first_quote) = app.estimate_request(t2).unwrap();
+        assert_eq!(
+            first_quote,
+            Quote::Exact(Draft {
+                asset: Asset::Eth,
+                to: parse_address(BOB).unwrap(),
+                amount: eth(1_500),
+            })
+        );
+
+        // Edit amount while the first quote is in flight; stale reply must not clear the new InFlight.
+        app.key_at(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), t2);
+        app.key_at(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), t2);
+        let t3 = t2 + QUOTE_DEBOUNCE;
+        let (second_id, second_quote) = app.estimate_request(t3).unwrap();
+        assert_ne!(first_id, second_id);
+        let stale_draft = Draft {
+            asset: Asset::Eth,
+            to: parse_address(BOB).unwrap(),
+            amount: eth(1_500),
+        };
+        app.estimated(
+            first_id,
+            Ok(Quoted {
+                draft: stale_draft,
+                fee: FEE,
+            }),
+        );
+        assert!(matches!(
+            app.quote,
+            QuoteState::InFlight { id, .. } if id == second_id
+        ));
+        assert_eq!(app.fee(), None);
+
+        let fresh_draft = match second_quote {
+            Quote::Exact(draft) => draft,
+            Quote::MaxEth { .. } => unreachable!(),
+        };
+        app.estimated(
+            second_id,
+            Ok(Quoted {
+                draft: fresh_draft,
+                fee: FEE,
+            }),
+        );
+        assert_eq!(app.fee(), Some(Ok(&FEE)));
+        assert!(!app.is_estimating());
+
+        // Enter flushes a pending debounce immediately instead of waiting 250 ms.
+        app.key_at(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), t3);
+        app.key_at(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE), t3);
+        assert_eq!(app.estimate_request(t3), None);
+        app.key_at(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), t3);
+        assert!(app.estimate_request(t3).is_some());
+    }
+
+    #[test]
+    fn zero_over_balance_and_unproven_amounts_never_request_a_quote() {
+        let mut app = ready(Network::Sepolia);
+        let t0 = Instant::now();
+        app.form.field = Field::To;
+        app.paste(BOB, t0);
+        app.form.field = Field::Amount;
+
+        for bad in ["0", "0.000", "3.1", "999"] {
+            app.form.amount.clear();
+            app.paste(bad, t0);
+            assert_eq!(app.quote, QuoteState::Idle, "{bad}");
+            assert!(!app.is_estimating(), "{bad}");
+            assert_eq!(app.estimate_request(t0 + QUOTE_DEBOUNCE), None, "{bad}");
+        }
+
+        app.balances_at(
+            Balances {
+                eth: None,
+                tokens: Vec::new(),
+                name: None,
+            },
+            t0,
+        );
+        app.form.amount.clear();
+        app.paste("1", t0);
+        assert_eq!(app.quote, QuoteState::Idle);
+        assert!(!app.is_estimating());
+        assert_eq!(app.estimate_request(t0 + QUOTE_DEBOUNCE), None);
+    }
+
+    #[test]
+    fn head_advance_keeps_previous_fee_displayed_while_refreshing_in_flight() {
+        let mut app = ready(Network::Sepolia);
+        let t0 = Instant::now();
+        app.form.field = Field::Amount;
+        app.paste("1", t0);
+        app.form.field = Field::To;
+        app.paste(BOB, t0);
+        let (first_id, first_quote) = app.estimate_request(t0).unwrap();
+        let draft = match first_quote {
+            Quote::Exact(draft) => draft,
+            Quote::MaxEth { .. } => unreachable!(),
+        };
+        app.estimated(first_id, Ok(Quoted { draft, fee: FEE }));
+        assert_eq!(app.fee(), Some(Ok(&FEE)));
+
+        let t1 = t0 + Duration::from_secs(12);
+        app.health_at(101, 1, t1);
+        assert_eq!(app.fee(), Some(Ok(&FEE)));
+        assert!(!app.is_estimating());
+
+        let (second_id, second_quote) = app.estimate_request(t1).unwrap();
+        assert_ne!(first_id, second_id);
+        assert_eq!(second_quote, first_quote);
+        assert_eq!(app.fee(), Some(Ok(&FEE)));
+        assert!(!app.is_estimating());
+
+        let updated = Fee {
+            max_fee_per_gas: 3_000_000_000,
+            ..FEE
+        };
+        app.estimated(
+            second_id,
+            Ok(Quoted {
+                draft,
+                fee: updated,
+            }),
+        );
+        assert_eq!(app.fee(), Some(Ok(&updated)));
+    }
+
+    #[test]
+    fn unlocking_and_saving_ignore_all_keys_except_ctrl_c() {
+        let mut app = App::new(Network::Sepolia, SEPOLIA_ID, REGISTRY, false);
+        typed(&mut app, "hunter2");
+        assert_eq!(press(&mut app, KeyCode::Enter), Some(Action::Unlock));
+        assert!(app.unlocking);
+        for key in [
+            KeyCode::Esc,
+            KeyCode::Tab,
+            KeyCode::Enter,
+            KeyCode::Char('x'),
+            KeyCode::Backspace,
+        ] {
+            assert_eq!(press(&mut app, key), None, "{key:?}");
+        }
+        assert_eq!(app.screen, Screen::Unlock);
+        assert_eq!(app.key(ctrl('c')), Some(Action::Quit));
+
+        let mut setup = setting_up(None);
+        setup.screen = Screen::Password;
+        setup.setup.saving = true;
+        for key in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('a')] {
+            assert_eq!(press(&mut setup, key), None, "{key:?}");
+        }
+        assert_eq!(setup.screen, Screen::Password);
+        assert_eq!(setup.key(ctrl('c')), Some(Action::Quit));
     }
 }

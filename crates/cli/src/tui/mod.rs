@@ -30,9 +30,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tracing_subscriber::fmt::MakeWriter;
+use zeroize::Zeroizing;
 
-use self::app::{Action, App, Balances, CAT_FRAME, HistoryLines, HistoryPane, RequestId};
-use self::transfer::{Quote, Quoted, UnlockError};
+use self::app::{Action, App, Balances, CAT_FRAME, HistoryLines, HistoryPane, QuoteId, ResolveId};
+use self::transfer::{Quoted, UnlockError};
 use self::view::View;
 use self::wallet::Saved;
 use crate::activity::{NO_HISTORY, Owner, Reader, coverage_line, entries, unix_now};
@@ -53,6 +54,9 @@ const TICK: Duration = Duration::from_secs(1);
 
 /// How long the key reader waits for input before checking whether the TUI has gone.
 const KEY_POLL: Duration = Duration::from_millis(100);
+
+/// How often the braille spinner ticks while scrypt unlocks or encrypts a keystore.
+const SPINNER_TICK: Duration = Duration::from_millis(100);
 
 /// How long the TUI waits at exit for the render thread to restore the terminal. A render
 /// thread still blocked writing is left behind, so it cannot keep the process alive.
@@ -264,9 +268,67 @@ fn release_raw() {
 enum Done {
     Balances(Vec<(Address, Balances)>),
     History(Address, Option<HistoryLines>),
-    Estimated(Box<(Quote, u64, Result<Quoted, String>)>),
-    Resolved(RequestId, Result<Address, String>),
+    Estimated(QuoteId, Result<Quoted, String>),
+    Resolved(ResolveId, Result<Address, String>),
     Sent(Result<TxHash, String>),
+}
+
+type UnlockJob = JoinHandle<(Result<PrivateKeySigner, UnlockError>, Zeroizing<String>)>;
+type SaveJob = JoinHandle<(Result<Saved, wallet::SaveError>, Zeroizing<String>)>;
+
+/// Background crypto work running inside [`Ui::session`] while input and rendering stay live.
+enum SessionJob {
+    Unlock { path: PathBuf, task: UnlockJob },
+    Save(SaveJob),
+}
+
+enum SessionJobDone {
+    Unlock(
+        Result<(Result<PrivateKeySigner, UnlockError>, Zeroizing<String>), tokio::task::JoinError>,
+    ),
+    Save(Result<(Result<Saved, wallet::SaveError>, Zeroizing<String>), tokio::task::JoinError>),
+}
+
+/// Current instant from tokio's clock.
+fn now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
+/// Drives the braille spinner inside [`Ui::session_with`].
+enum SpinnerClock {
+    Interval(tokio::time::Interval),
+    #[cfg(test)]
+    Manual(mpsc::UnboundedReceiver<()>),
+}
+
+impl SpinnerClock {
+    fn interval(period: Duration) -> Self {
+        let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        Self::Interval(interval)
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Self::Interval(interval) => interval.reset(),
+            #[cfg(test)]
+            Self::Manual(_) => {}
+        }
+    }
+
+    async fn tick(&mut self) {
+        match self {
+            Self::Interval(interval) => {
+                interval.tick().await;
+            }
+            #[cfg(test)]
+            Self::Manual(rx) => {
+                if rx.recv().await.is_none() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
 }
 
 /// Where the key the TUI sends from comes from.
@@ -304,8 +366,13 @@ pub fn run(
     app.watch_list(&node_config.watch.addresses);
     app.history = node_config.watch.history.then(HistoryPane::default);
     let data_dir = node_config.data_dir.clone();
-    if wallet == Wallet::Setup {
-        app.setup(process_env("HOME").map(PathBuf::from));
+    let home = process_env("HOME").map(PathBuf::from);
+    match &wallet {
+        Wallet::Setup => app.setup(home),
+        Wallet::Keystore(path) => {
+            app.setup.home = home;
+            app.keystore = Some(path.clone());
+        }
     }
     let terminal = open(init, restore).wrap_err("cannot open the terminal UI")?;
     (app.width, app.height) = crossterm::terminal::size().unwrap_or_default();
@@ -434,11 +501,11 @@ impl Ui<'_> {
         } else {
             Vec::new()
         };
-        let now = Instant::now();
-        self.app.shown(now);
+        let at = now();
+        self.app.shown(at);
         self.app.set_detail_end(view::detail_end(&self.app));
         self.views
-            .send(View::new(&self.app, logs, now))
+            .send(View::new(&self.app, logs, at))
             .map_err(|_| eyre::eyre!("the terminal UI stopped drawing"))
     }
 
@@ -446,100 +513,166 @@ impl Ui<'_> {
     /// without one. A new keystore or watched address is recorded in the config file at
     /// `config`. `None` when the user quits first.
     async fn session(&mut self, wallet: Wallet, config: &Path) -> eyre::Result<Option<Session>> {
+        self.session_with(
+            wallet,
+            config,
+            SpinnerClock::interval(SPINNER_TICK),
+            |path, password| {
+                tokio::task::spawn_blocking(move || (transfer::unlock(&path, &password), password))
+            },
+        )
+        .await
+    }
+
+    /// [`Ui::session`] with an injectable spinner clock and unlock task so tests can verify
+    /// spinner ticks, resize, and Ctrl-C responsiveness without real sleeps.
+    async fn session_with(
+        &mut self,
+        wallet: Wallet,
+        config: &Path,
+        mut spinner: SpinnerClock,
+        spawn_unlock: impl Fn(PathBuf, Zeroizing<String>) -> UnlockJob,
+    ) -> eyre::Result<Option<Session>> {
         let mut keystore = match wallet {
-            Wallet::Keystore(path) => Some(path),
+            Wallet::Keystore(path) => {
+                if self.app.keystore.is_none() {
+                    self.app.keystore = Some(path.clone());
+                }
+                Some(path)
+            }
             Wallet::Setup => None,
         };
         let shutdown = run::shutdown_signal();
         tokio::pin!(shutdown);
+        let mut job: Option<SessionJob> = None;
         loop {
             self.draw()?;
-            let event = tokio::select! {
-                event = self.input.recv() => event,
+            tokio::select! {
+                event = self.input.recv() => {
+                    let key = match event {
+                        None => return Ok(None),
+                        Some(Event::Resize(width, height)) => {
+                            (self.app.width, self.app.height) = (width, height);
+                            continue;
+                        }
+                        Some(Event::Paste(text)) => {
+                            self.app.paste(&text, now());
+                            continue;
+                        }
+                        Some(Event::Key(key)) => key,
+                        Some(Event::FocusGained | Event::FocusLost | Event::Mouse(_)) => continue,
+                    };
+                    match self.app.key_at(key, now()) {
+                        Some(Action::Unlock) => {
+                            let Some(path) = keystore.clone() else {
+                                eyre::bail!("the TUI asked to unlock with no keystore");
+                            };
+                            let password = self.app.take_password();
+                            spinner.reset();
+                            let task = spawn_unlock(path.clone(), password);
+                            job = Some(SessionJob::Unlock { path, task });
+                        }
+                        Some(Action::Open(path)) => keystore = Some(path),
+                        Some(Action::Save) => {
+                            let Some(secret) = self.app.take_secret() else {
+                                eyre::bail!("the TUI asked to save with no wallet to save");
+                            };
+                            let password = self.app.take_password();
+                            let target = config.to_owned();
+                            spinner.reset();
+                            let task = tokio::task::spawn_blocking(move || {
+                                (wallet::save(&secret, &password, &target), password)
+                            });
+                            job = Some(SessionJob::Save(task));
+                        }
+                        Some(Action::Watch) => return Ok(Some(Session::Watch)),
+                        Some(Action::Record(address)) => {
+                            let target = config.to_owned();
+                            let recorded = tokio::task::spawn_blocking(move || {
+                                wallet::record_address(&target, address)
+                            })
+                            .await?;
+                            if let Err(reason) = recorded {
+                                self.app.unrecorded_address(address, config, &reason);
+                            }
+                            return Ok(Some(Session::Watch));
+                        }
+                        Some(Action::Quit) => return Ok(None),
+                        Some(Action::Send(..)) | None => {}
+                    }
+                }
+                finished = async {
+                    match job.as_mut() {
+                        Some(SessionJob::Unlock { task, .. }) => {
+                            SessionJobDone::Unlock(task.await)
+                        }
+                        Some(SessionJob::Save(task)) => SessionJobDone::Save(task.await),
+                        None => std::future::pending().await,
+                    }
+                }, if job.is_some() => {
+                    let previous = job.take();
+                    match finished {
+                        SessionJobDone::Unlock(result) => {
+                            let (unlocked, password) = result?;
+                            self.app.return_password(password);
+                            match unlocked {
+                                Ok(signer) => {
+                                    let address = signer.address();
+                                    self.app.unlocked(Ok(address));
+                                    if self.app.should_record_keystore()
+                                        && let Some(SessionJob::Unlock { path, .. }) = previous
+                                    {
+                                        let target = config.to_owned();
+                                        let record_path = path.clone();
+                                        let recorded = tokio::task::spawn_blocking(move || {
+                                            wallet::record_keystore(&target, &record_path)
+                                        })
+                                        .await?;
+                                        if let Err(err) = recorded {
+                                            self.app.unrecorded_keystore(
+                                                address,
+                                                &path,
+                                                config,
+                                                &err.reason(),
+                                            );
+                                        }
+                                    }
+                                    return Ok(Some(Session::Wallet(Arc::new(signer))));
+                                }
+                                Err(UnlockError::WrongPassword) => {
+                                    self.app
+                                        .unlock_failed("wrong password, try again".to_owned());
+                                }
+                                Err(err) => self.app.unlock_failed(err.to_string()),
+                            }
+                        }
+                        SessionJobDone::Save(result) => {
+                            let (saved, password) = result?;
+                            self.app.return_password(password);
+                            match saved {
+                                Ok(Saved::Written(signer, path)) => {
+                                    self.app.saved(signer.address(), &path);
+                                    return Ok(Some(Session::Wallet(Arc::new(signer))));
+                                }
+                                Ok(Saved::Unrecorded(signer, path, reason)) => {
+                                    self.app
+                                        .unrecorded(signer.address(), &path, config, &reason);
+                                    return Ok(Some(Session::Wallet(Arc::new(signer))));
+                                }
+                                Ok(Saved::Exists(address, path)) => {
+                                    self.app.kept(address, &path);
+                                    keystore = Some(path);
+                                }
+                                Err(err) => self.app.save_failed(&err.to_string()),
+                            }
+                        }
+                    }
+                }
+                _ = spinner.tick(), if job.is_some() => {
+                    self.app.tick_frame();
+                }
                 _ = &mut shutdown => return Ok(None),
                 () = self.views.closed() => eyre::bail!("the terminal UI stopped drawing"),
-            };
-            let key = match event {
-                None => return Ok(None),
-                Some(Event::Resize(width, height)) => {
-                    (self.app.width, self.app.height) = (width, height);
-                    continue;
-                }
-                Some(Event::Paste(text)) => {
-                    self.app.paste(&text, Instant::now());
-                    continue;
-                }
-                Some(Event::Key(key)) => key,
-                Some(Event::FocusGained | Event::FocusLost | Event::Mouse(_)) => continue,
-            };
-            match self.app.key(key) {
-                Some(Action::Unlock) => {
-                    let Some(path) = keystore.clone() else {
-                        eyre::bail!("the TUI asked to unlock with no keystore");
-                    };
-                    self.draw()?;
-                    let password = self.app.take_password();
-                    let (unlocked, password) = tokio::task::spawn_blocking(move || {
-                        (transfer::unlock(&path, &password), password)
-                    })
-                    .await?;
-                    self.app.return_password(password);
-                    match unlocked {
-                        Ok(signer) => {
-                            self.app.unlocked(Ok(signer.address()));
-                            return Ok(Some(Session::Wallet(Arc::new(signer))));
-                        }
-                        Err(UnlockError::WrongPassword) => {
-                            self.app
-                                .unlocked(Err(UnlockError::WrongPassword.to_string()));
-                        }
-                        Err(err) => return Err(err.into()),
-                    }
-                }
-                Some(Action::Open(path)) => keystore = Some(path),
-                Some(Action::Save) => {
-                    let Some(secret) = self.app.take_secret() else {
-                        eyre::bail!("the TUI asked to save with no wallet to save");
-                    };
-                    self.draw()?;
-                    let password = self.app.take_password();
-                    let target = config.to_owned();
-                    let (saved, password) = tokio::task::spawn_blocking(move || {
-                        (wallet::save(&secret, &password, &target), password)
-                    })
-                    .await?;
-                    self.app.return_password(password);
-                    match saved {
-                        Ok(Saved::Written(signer, path)) => {
-                            self.app.saved(signer.address(), &path);
-                            return Ok(Some(Session::Wallet(Arc::new(signer))));
-                        }
-                        Ok(Saved::Unrecorded(signer, path, reason)) => {
-                            self.app
-                                .unrecorded(signer.address(), &path, config, &reason);
-                            return Ok(Some(Session::Wallet(Arc::new(signer))));
-                        }
-                        Ok(Saved::Exists(address, path)) => {
-                            self.app.kept(address, &path);
-                            keystore = Some(path);
-                        }
-                        Err(err) => self.app.save_failed(&err.to_string()),
-                    }
-                }
-                Some(Action::Watch) => return Ok(Some(Session::Watch)),
-                Some(Action::Record(address)) => {
-                    let target = config.to_owned();
-                    let recorded = tokio::task::spawn_blocking(move || {
-                        wallet::record_address(&target, address)
-                    })
-                    .await?;
-                    if let Err(reason) = recorded {
-                        self.app.unrecorded_address(address, config, &reason);
-                    }
-                    return Ok(Some(Session::Watch));
-                }
-                Some(Action::Quit) => return Ok(None),
-                Some(Action::Send(..)) | None => {}
             }
         }
     }
@@ -573,6 +706,10 @@ impl Ui<'_> {
         let ui: eyre::Result<eyre::Result<()>> = async {
             loop {
                 self.draw()?;
+                let deadline = self
+                    .app
+                    .next_deadline()
+                    .filter(|_| node.is_some() || self.app.screen == app::Screen::Excited);
                 tokio::select! {
                     joined = &mut serving => {
                         return Ok(match joined {
@@ -581,7 +718,7 @@ impl Ui<'_> {
                         });
                     }
                     changed = startup.changed(), if startup_open => match changed {
-                        Ok(()) => self.app.startup(*startup.borrow_and_update(), Instant::now()),
+                        Ok(()) => self.app.startup(*startup.borrow_and_update(), now()),
                         Err(_) => startup_open = false,
                     },
                     started = &mut node_rx, if node_pending => {
@@ -596,9 +733,9 @@ impl Ui<'_> {
                                 (self.app.width, self.app.height) = (width, height);
                             }
                             Event::Paste(text) => {
-                                self.app.paste(&text, Instant::now());
+                                self.app.paste(&text, now());
                             }
-                            Event::Key(key) => match self.app.key(key) {
+                            Event::Key(key) => match self.app.key_at(key, now()) {
                                 Some(Action::Quit) => {
                                     if let Some(quit) = quit.take() {
                                         let _ = quit.send(());
@@ -631,23 +768,30 @@ impl Ui<'_> {
                         }
                     }
                     Some(finished) = tasks.join_next() => match finished {
-                        Ok(Done::Balances(balances)) => self.app.refreshed(balances),
+                        Ok(Done::Balances(balances)) => self.app.refreshed_at(balances, now()),
                         Ok(Done::History(account, lines)) => self.app.history_read(account, lines),
-                        Ok(Done::Estimated(estimated)) => {
-                            let (quote, head, quoted) = *estimated;
-                            self.app.estimated(quote, head, quoted);
-                        }
-                        Ok(Done::Resolved(id, resolved)) => self.app.resolved(id, resolved),
+                        Ok(Done::Estimated(id, quoted)) => self.app.estimated(id, quoted),
+                        Ok(Done::Resolved(id, resolved)) => self.app.resolved(id, resolved, now()),
                         Ok(Done::Sent(sent)) => self.app.sent(sent),
                         Err(err) if err.is_cancelled() => {}
                         Err(err) => return Err(err).wrap_err("a TUI task failed"),
                     },
+                    () = async {
+                        if let Some(due) = deadline {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }, if deadline.is_some() => {
+                        self.app.poll_timers(now());
+                    }
                     _ = frames.tick(), if self.app.cat().is_some() => {}
                     _ = ticks.tick() => {
-                        self.app.tick(Instant::now());
+                        let at = now();
+                        self.app.tick(at);
                         if let Some(node) = &node {
                             let health = node.health();
-                            self.app.health(health.head.number, health.state_peers);
+                            self.app.health_at(health.head.number, health.state_peers, at);
                             self.app.pinned(
                                 health.pinned.held,
                                 health.pinned.total,
@@ -678,8 +822,9 @@ impl Ui<'_> {
                 let Session::Wallet(signer) = &session else {
                     continue;
                 };
-                if let (Some(node), Some(resolver), Some((name, id))) =
-                    (&node, resolver, self.app.resolve_request())
+                let at = now();
+                if let (Some(node), Some(resolver), Some((id, name))) =
+                    (&node, resolver, self.app.resolve_request(at))
                 {
                     let node = node.clone();
                     let from = signer.address();
@@ -688,15 +833,14 @@ impl Ui<'_> {
                         Done::Resolved(id, resolved)
                     });
                 }
-                if let (Some(node), Some(quote)) = (&node, self.app.estimate_request()) {
+                if let (Some(node), Some((id, quote))) = (&node, self.app.estimate_request(at)) {
                     let node = node.clone();
                     let from = signer.address();
-                    let head = self.app.head;
                     tasks.spawn(async move {
                         let quoted = transfer::quote(&node, from, &quote)
                             .await
                             .map_err(|err| err.to_string());
-                        Done::Estimated(Box::new((quote, head, quoted)))
+                        Done::Estimated(id, quoted)
                     });
                 }
             }
@@ -1270,5 +1414,220 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(ui.app.form.amount.as_str(), "0.25");
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_keystore_reports_its_error_inline_without_aborting_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("corrupt.json");
+        std::fs::write(&bad, "{not valid keystore json").unwrap();
+        let mut app = App::new(Network::Sepolia, 11_155_111, &[], false);
+        app.setup(Some(dir.path().to_owned()));
+        app.setup.choice = app::Choice::Existing;
+        let (views, _latest) = watch::channel(View::new(&app, Vec::new(), Instant::now()));
+        let (input_tx, input) = mpsc::unbounded_channel();
+        let logs = LogBuffer::default();
+        let mut ui = Ui {
+            views,
+            app,
+            input,
+            logs: &logs,
+        };
+        // Pick Existing -> enter path -> try unlocking -> see inline error without aborting.
+        input_tx.send(Event::Key(KeyCode::Enter.into())).unwrap();
+        input_tx
+            .send(Event::Paste(bad.display().to_string()))
+            .unwrap();
+        input_tx.send(Event::Key(KeyCode::Enter.into())).unwrap();
+        input_tx.send(Event::Paste("hunter2".to_owned())).unwrap();
+        input_tx.send(Event::Key(KeyCode::Enter.into())).unwrap();
+        let mut latest = ui.views.subscribe();
+        let config_path = dir.path().join("config.toml");
+        let (outcome, ()) = tokio::join!(ui.session(Wallet::Setup, &config_path), async {
+            loop {
+                latest.changed().await.unwrap();
+                if format!("{:?}", *latest.borrow()).contains("cannot decrypt the keystore") {
+                    break;
+                }
+            }
+            drop(input_tx);
+        });
+        let outcome = outcome.expect("corrupt keystore must stay inline, not abort the TUI");
+        assert!(outcome.is_none());
+        assert_eq!(ui.app.screen, app::Screen::Unlock);
+        assert!(
+            ui.app
+                .unlock_error
+                .as_deref()
+                .is_some_and(|err| err.contains("cannot decrypt the keystore")),
+            "{:?}",
+            ui.app.unlock_error
+        );
+    }
+
+    #[tokio::test]
+    async fn session_ticks_spinner_and_handles_ctrl_c_while_unlock_runs() {
+        let app = App::new(Network::Sepolia, 11_155_111, &[], false);
+        let (views, mut latest) = watch::channel(View::new(&app, Vec::new(), now()));
+        let (input_tx, input) = mpsc::unbounded_channel();
+        let (tick_tx, tick_rx) = mpsc::unbounded_channel();
+        let logs = LogBuffer::default();
+        let mut ui = Ui {
+            views,
+            app,
+            input,
+            logs: &logs,
+        };
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+        let gate = Arc::new(tokio::sync::Mutex::new(Some(gate_rx)));
+        input_tx.send(Event::Paste("hunter2".to_owned())).unwrap();
+        input_tx.send(Event::Key(KeyCode::Enter.into())).unwrap();
+
+        let (outcome, ()) = tokio::join!(
+            ui.session_with(
+                Wallet::Keystore(PathBuf::from("/tmp/slow.json")),
+                Path::new("/tmp/config.toml"),
+                SpinnerClock::Manual(tick_rx),
+                move |_path, password| {
+                    let gate = Arc::clone(&gate);
+                    tokio::spawn(async move {
+                        if let Some(rx) = gate.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                        (Err(UnlockError::WrongPassword), password)
+                    })
+                },
+            ),
+            async {
+                loop {
+                    latest.changed().await.unwrap();
+                    if format!("{:?}", *latest.borrow()).contains("⠋ unlocking...") {
+                        break;
+                    }
+                }
+                tick_tx.send(()).unwrap();
+                input_tx.send(Event::Resize(96, 32)).unwrap();
+                input_tx.send(Event::Key(KeyCode::Esc.into())).unwrap();
+                input_tx
+                    .send(Event::Key(KeyCode::Char('a').into()))
+                    .unwrap();
+                loop {
+                    latest.changed().await.unwrap();
+                    if format!("{:?}", *latest.borrow()).contains("⠙ unlocking...") {
+                        break;
+                    }
+                }
+                input_tx
+                    .send(Event::Key(crossterm::event::KeyEvent::new(
+                        KeyCode::Char('c'),
+                        crossterm::event::KeyModifiers::CONTROL,
+                    )))
+                    .unwrap();
+            }
+        );
+        drop(gate_tx);
+        assert!(outcome.unwrap().is_none());
+        assert_eq!((ui.app.width, ui.app.height), (96, 32));
+        assert!(ui.app.frame >= 1, "spinner frame did not advance");
+    }
+
+    #[tokio::test]
+    async fn opening_an_existing_keystore_persists_it_in_config_and_tolerates_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "network = \"sepolia\"\n").unwrap();
+        let key_path = dir.path().join("existing.json");
+        std::fs::write(&key_path, "{}").unwrap();
+        let signer = PrivateKeySigner::from_slice(&[0x42; 32]).unwrap();
+        let expected = signer.address();
+
+        let mut app = App::new(Network::Sepolia, 11_155_111, &[], false);
+        app.setup(Some(dir.path().to_owned()));
+        app.setup.choice = app::Choice::Existing;
+        let (views, _latest) = watch::channel(View::new(&app, Vec::new(), now()));
+        let (input_tx, input) = mpsc::unbounded_channel();
+        let (_tick_tx, tick_rx) = mpsc::unbounded_channel();
+        let logs = LogBuffer::default();
+        let mut ui = Ui {
+            views,
+            app,
+            input,
+            logs: &logs,
+        };
+        input_tx.send(Event::Key(KeyCode::Enter.into())).unwrap();
+        input_tx
+            .send(Event::Paste(key_path.display().to_string()))
+            .unwrap();
+        input_tx.send(Event::Key(KeyCode::Enter.into())).unwrap();
+        input_tx.send(Event::Paste("hunter2".to_owned())).unwrap();
+        input_tx.send(Event::Key(KeyCode::Enter.into())).unwrap();
+        let cloned = signer.clone();
+        let session = ui
+            .session_with(
+                Wallet::Setup,
+                &config,
+                SpinnerClock::Manual(tick_rx),
+                move |_path, password| {
+                    let signer = cloned.clone();
+                    tokio::spawn(async move { (Ok(signer), password) })
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(session, Some(Session::Wallet(s)) if s.address() == expected));
+        assert_eq!(
+            crate::config::Config::load(&config)
+                .unwrap()
+                .unwrap()
+                .keystore,
+            Some(key_path.clone())
+        );
+
+        // Read-only config: unlock still succeeds and sets a non-fatal notice.
+        let ro_config = dir.path().join("ro.toml");
+        std::fs::write(&ro_config, "network = \"sepolia\"\n").unwrap();
+        std::fs::set_permissions(&ro_config, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let mut app = App::new(Network::Sepolia, 11_155_111, &[], false);
+        app.setup(Some(dir.path().to_owned()));
+        app.setup.choice = app::Choice::Existing;
+        let (views, _latest) = watch::channel(View::new(&app, Vec::new(), now()));
+        let (input_tx, input) = mpsc::unbounded_channel();
+        let (_tick_tx, tick_rx) = mpsc::unbounded_channel();
+        let mut ui = Ui {
+            views,
+            app,
+            input,
+            logs: &logs,
+        };
+        input_tx.send(Event::Key(KeyCode::Enter.into())).unwrap();
+        input_tx
+            .send(Event::Paste(key_path.display().to_string()))
+            .unwrap();
+        input_tx.send(Event::Key(KeyCode::Enter.into())).unwrap();
+        input_tx.send(Event::Paste("hunter2".to_owned())).unwrap();
+        input_tx.send(Event::Key(KeyCode::Enter.into())).unwrap();
+        let session = ui
+            .session_with(
+                Wallet::Setup,
+                &ro_config,
+                SpinnerClock::Manual(tick_rx),
+                move |_path, password| {
+                    let signer = signer.clone();
+                    tokio::spawn(async move { (Ok(signer), password) })
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(session, Some(Session::Wallet(s)) if s.address() == expected));
+        assert!(
+            ui.app
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("could not record")),
+            "{:?}",
+            ui.app.notice
+        );
     }
 }
