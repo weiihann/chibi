@@ -11,7 +11,7 @@ pub mod view;
 pub mod wallet;
 
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -33,11 +33,11 @@ use tracing_subscriber::fmt::MakeWriter;
 use zeroize::Zeroizing;
 
 use self::app::{
-    Action, App, Balances, CAT_FRAME, HistoryLines, HistoryPane, Notice, NoticeKind, QuoteId,
+    Action, App, Balances, CAT_FRAME, HistoryCache, HistoryLines, Notice, NoticeKind, QuoteId,
     ResolveId,
 };
 use self::transfer::{Quoted, UnlockError};
-use self::view::View;
+use self::view::{LogSnapshot, View};
 use self::wallet::Saved;
 use crate::activity::{NO_HISTORY, Owner, Reader, coverage_line, entries, unix_now};
 use crate::config::process_env;
@@ -75,13 +75,21 @@ pub struct LogBuffer(Arc<Mutex<VecDeque<String>>>);
 
 impl LogBuffer {
     /// The newest `count` lines, oldest first.
+    #[cfg(test)]
     pub fn tail(&self, count: usize) -> Vec<String> {
+        self.window(count, 0).0
+    }
+
+    /// Returns `(visible_lines, total_lines, clamped_offset)` for a viewport of `visible` lines
+    /// scrolled `offset_from_bottom` lines above the newest entry across all [`LOG_LINES`].
+    pub fn window(&self, visible: usize, offset_from_bottom: usize) -> (Vec<String>, usize, usize) {
         let lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        lines
-            .iter()
-            .skip(lines.len().saturating_sub(count))
-            .cloned()
-            .collect()
+        let total = lines.len();
+        let max_offset = total.saturating_sub(visible);
+        let clamped = offset_from_bottom.min(max_offset);
+        let end = total.saturating_sub(clamped);
+        let start = end.saturating_sub(visible);
+        (lines.range(start..end).cloned().collect(), total, clamped)
     }
 
     fn push(&self, text: &str) {
@@ -188,16 +196,72 @@ fn hook_releasing<T>(open: impl FnOnce() -> T, release: fn()) -> T {
     opened
 }
 
-/// Draws the latest view until every sender is dropped, then restores the terminal. Runs on
-/// its own thread, so a terminal whose writes block stalls only this thread.
+/// Encodes `bytes` with the standard RFC 4648 base64 alphabet and `=` padding.
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(char::from(TABLE[usize::from(b0 >> 2)]));
+        out.push(char::from(
+            TABLE[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))],
+        ));
+        out.push(if chunk.len() > 1 {
+            char::from(TABLE[usize::from(((b1 & 0x0f) << 2) | (b2 >> 6))])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(TABLE[usize::from(b2 & 0x3f)])
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Standard unwrapped OSC-52 clipboard sequence for `text`.
+fn osc52(text: &str) -> String {
+    format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()))
+}
+
+/// Draws the latest view until every sender is dropped, emitting any new OSC-52 clipboard write
+/// directly to stdout once per sequence number, then restores the terminal. Runs on its own
+/// thread, so a terminal whose writes block stalls only this thread.
 fn render<B: Backend>(
+    terminal: Restoring<B>,
+    views: watch::Receiver<View>,
+    runtime: &Handle,
+) -> Result<(), B::Error> {
+    render_with(terminal, views, runtime, |sequence| {
+        let mut out = io::stdout().lock();
+        out.write_all(sequence.as_bytes())?;
+        out.flush()
+    })
+}
+
+/// [`render`] with an injectable OSC-52 sink so tests can verify clipboard framing and
+/// sequence-number deduplication without touching stdout.
+fn render_with<B: Backend>(
     mut terminal: Restoring<B>,
     mut views: watch::Receiver<View>,
     runtime: &Handle,
+    mut write_osc52: impl FnMut(&str) -> io::Result<()>,
 ) -> Result<(), B::Error> {
+    let mut last_copied_seq = 0u64;
     loop {
         let latest = views.borrow_and_update().clone();
+        let clipboard = latest
+            .clipboard()
+            .filter(|write| write.seq > last_copied_seq)
+            .cloned();
         terminal.terminal.draw(|frame| view::draw(frame, latest))?;
+        if let Some(write) = clipboard {
+            last_copied_seq = write.seq;
+            let _ = write_osc52(&osc52(&write.text));
+        }
         if runtime.block_on(views.changed()).is_err() {
             return Ok(());
         }
@@ -367,7 +431,7 @@ pub fn run(
     let mut app = App::new(node_config.network, spec.chain_id(), spec.tokens, logs_open);
     app.color_profile = ColorProfile::detect_tui(process_env);
     app.watch_list(&node_config.watch.addresses);
-    app.history = node_config.watch.history.then(HistoryPane::default);
+    app.history = node_config.watch.history.then(HistoryCache::default);
     let data_dir = node_config.data_dir.clone();
     let home = process_env("HOME").map(PathBuf::from);
     match &wallet {
@@ -381,7 +445,7 @@ pub fn run(
     (app.width, app.height) = crossterm::terminal::size().unwrap_or_default();
     let (input_tx, input) = mpsc::unbounded_channel();
     let reader = thread::spawn(move || read_input(&input_tx));
-    let (views, latest) = watch::channel(View::new(&app, Vec::new(), Instant::now()));
+    let (views, latest) = watch::channel(View::new(&app, LogSnapshot::default(), Instant::now()));
     let handle = runtime.handle().clone();
     let renderer = Renderer {
         thread: Some(thread::spawn(move || render(terminal, latest, &handle))),
@@ -501,16 +565,28 @@ struct Ui<'a> {
 
 impl Ui<'_> {
     /// Hands the render thread the screen for the current state, and stores in the app where
-    /// its details end on that screen, so the next key scrolls them against what is drawn.
+    /// its scrollable overlays and log drawer end on that screen, so the next key scrolls them
+    /// against what is drawn.
     fn draw(&mut self) -> eyre::Result<()> {
-        let logs = if self.app.logs {
-            self.logs.tail(usize::from(view::LOG_PANE_LINES))
-        } else {
-            Vec::new()
-        };
         let at = now();
         self.app.shown(at);
+        let logs = if self.app.log_drawer.is_open() {
+            let visible = view::log_visible_lines(&self.app);
+            let (lines, total, offset_from_bottom) = self
+                .logs
+                .window(visible, self.app.log_drawer.offset_from_bottom());
+            self.app.set_log_end(total.saturating_sub(visible));
+            LogSnapshot {
+                lines,
+                total,
+                offset_from_bottom,
+            }
+        } else {
+            self.app.set_log_end(0);
+            LogSnapshot::default()
+        };
         self.app.set_detail_end(view::detail_end(&self.app));
+        self.app.set_help_end(view::help_end(&self.app));
         self.views
             .send(View::new(&self.app, logs, at))
             .map_err(|_| eyre::eyre!("the terminal UI stopped drawing"))
@@ -847,6 +923,18 @@ impl Ui<'_> {
                         }
                     }
                 }
+                if quit.is_some()
+                    && let Some(account) = self.app.history_request(false)
+                {
+                    let reader = Reader {
+                        account,
+                        owner: Owner::of(account, self.app.sender),
+                        registry: self.app.registry,
+                        now: unix_now(),
+                        explorer: self.app.explorer,
+                    };
+                    refresh_history(data_dir, self.app.chain_id, reader, &mut tasks);
+                }
                 let Session::Wallet(signer) = &session else {
                     continue;
                 };
@@ -972,7 +1060,6 @@ fn balances(holding: &Holding, registry: &[Token]) -> Balances {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc as std_mpsc;
 
@@ -1060,7 +1147,8 @@ mod tests {
         };
         let terminal = open(|| Terminal::new(stalled), || {}).unwrap();
         let app = App::new(Network::Sepolia, 11_155_111, &[], false);
-        let (views, latest) = watch::channel(View::new(&app, Vec::new(), Instant::now()));
+        let (views, latest) =
+            watch::channel(View::new(&app, LogSnapshot::default(), Instant::now()));
         let handle = Handle::current();
         let renderer = thread::spawn(move || render(terminal, latest, &handle));
         let (_input_tx, input) = mpsc::unbounded_channel();
@@ -1146,7 +1234,8 @@ mod tests {
         let terminal = open(|| Terminal::new(stalled), restored).unwrap();
         let mut app = App::new(Network::Sepolia, 11_155_111, &[], false);
         app.unlocked(Ok(sender));
-        let (views, latest) = watch::channel(View::new(&app, Vec::new(), Instant::now()));
+        let (views, latest) =
+            watch::channel(View::new(&app, LogSnapshot::default(), Instant::now()));
         let handle = Handle::current();
         let renderer = thread::spawn(move || render(terminal, latest, &handle));
         entered.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1216,7 +1305,8 @@ mod tests {
         let handle = runtime.handle().clone();
         let unwound = std::panic::catch_unwind(move || {
             let app = App::new(Network::Sepolia, 11_155_111, &[], false);
-            let (views, latest) = watch::channel(View::new(&app, Vec::new(), Instant::now()));
+            let (views, latest) =
+                watch::channel(View::new(&app, LogSnapshot::default(), Instant::now()));
             let _renderer = Renderer {
                 thread: Some(thread::spawn(move || render(terminal, latest, &handle))),
                 release_raw: || {},
@@ -1376,7 +1466,8 @@ mod tests {
     #[tokio::test]
     async fn session_forwards_bracketed_paste_to_the_unlock_prompt() {
         let app = App::new(Network::Sepolia, 11_155_111, &[], false);
-        let (views, _latest) = watch::channel(View::new(&app, Vec::new(), Instant::now()));
+        let (views, _latest) =
+            watch::channel(View::new(&app, LogSnapshot::default(), Instant::now()));
         let (input_tx, input) = mpsc::unbounded_channel();
         let logs = LogBuffer::default();
         let mut ui = Ui {
@@ -1411,7 +1502,7 @@ mod tests {
         app.health(100, 1);
         assert_eq!(app.screen, app::Screen::Ready);
 
-        let (views, _latest) = watch::channel(View::new(&app, Vec::new(), now));
+        let (views, _latest) = watch::channel(View::new(&app, LogSnapshot::default(), now));
         let (input_tx, input) = mpsc::unbounded_channel();
         let logs = LogBuffer::default();
         let mut ui = Ui {
@@ -1457,7 +1548,8 @@ mod tests {
         let mut app = App::new(Network::Sepolia, 11_155_111, &[], false);
         app.setup(Some(dir.path().to_owned()));
         app.setup.choice = app::Choice::Existing;
-        let (views, _latest) = watch::channel(View::new(&app, Vec::new(), Instant::now()));
+        let (views, _latest) =
+            watch::channel(View::new(&app, LogSnapshot::default(), Instant::now()));
         let (input_tx, input) = mpsc::unbounded_channel();
         let logs = LogBuffer::default();
         let mut ui = Ui {
@@ -1501,7 +1593,7 @@ mod tests {
     #[tokio::test]
     async fn session_ticks_spinner_and_handles_ctrl_c_while_unlock_runs() {
         let app = App::new(Network::Sepolia, 11_155_111, &[], false);
-        let (views, mut latest) = watch::channel(View::new(&app, Vec::new(), now()));
+        let (views, mut latest) = watch::channel(View::new(&app, LogSnapshot::default(), now()));
         let (input_tx, input) = mpsc::unbounded_channel();
         let (tick_tx, tick_rx) = mpsc::unbounded_channel();
         let logs = LogBuffer::default();
@@ -1579,7 +1671,7 @@ mod tests {
         let mut app = App::new(Network::Sepolia, 11_155_111, &[], false);
         app.setup(Some(dir.path().to_owned()));
         app.setup.choice = app::Choice::Existing;
-        let (views, _latest) = watch::channel(View::new(&app, Vec::new(), now()));
+        let (views, _latest) = watch::channel(View::new(&app, LogSnapshot::default(), now()));
         let (input_tx, input) = mpsc::unbounded_channel();
         let (_tick_tx, tick_rx) = mpsc::unbounded_channel();
         let logs = LogBuffer::default();
@@ -1625,7 +1717,7 @@ mod tests {
         let mut app = App::new(Network::Sepolia, 11_155_111, &[], false);
         app.setup(Some(dir.path().to_owned()));
         app.setup.choice = app::Choice::Existing;
-        let (views, _latest) = watch::channel(View::new(&app, Vec::new(), now()));
+        let (views, _latest) = watch::channel(View::new(&app, LogSnapshot::default(), now()));
         let (input_tx, input) = mpsc::unbounded_channel();
         let (_tick_tx, tick_rx) = mpsc::unbounded_channel();
         let mut ui = Ui {
@@ -1661,6 +1753,188 @@ mod tests {
                 .is_some_and(|n| n.text.contains("could not record")),
             "{:?}",
             ui.app.notice
+        );
+    }
+
+    #[test]
+    fn base64_and_osc52_encode_rfc4648_vectors_unwrapped() {
+        for (input, expected) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+            (
+                "0x3499ddf9E66b53Ca484554d5309Bf32521AAE5a7",
+                "MHgzNDk5ZGRmOUU2NmI1M0NhNDg0NTU0ZDUzMDlCZjMyNTIxQUFFNWE3",
+            ),
+        ] {
+            assert_eq!(base64_encode(input.as_bytes()), expected, "{input}");
+        }
+        let seq = osc52("foobar");
+        assert_eq!(seq, "\x1b]52;c;Zm9vYmFy\x07");
+        assert!(!seq.contains("\x1bPtmux;"));
+    }
+
+    #[test]
+    fn render_emits_unwrapped_osc52_once_per_clipboard_sequence_number() {
+        let runtime = Runtime::new().unwrap();
+        let terminal = open(|| Terminal::new(TestBackend::new(80, 24)), || {}).unwrap();
+        let mut app = App::new(Network::Sepolia, 11_155_111, &[], false);
+        let t0 = Instant::now();
+        let (views, latest) = watch::channel(View::new(&app, LogSnapshot::default(), t0));
+        let (emitted_tx, emitted_rx) = std_mpsc::channel::<String>();
+        let handle = runtime.handle().clone();
+        let renderer = thread::spawn(move || {
+            render_with(terminal, latest, &handle, |seq| {
+                let _ = emitted_tx.send(seq.to_owned());
+                Ok(())
+            })
+        });
+
+        // First copy emits once; redrawing with the same seq emits nothing again.
+        app.copy("0x1111".to_owned(), "address", t0);
+        views
+            .send(View::new(&app, LogSnapshot::default(), t0))
+            .unwrap();
+        assert_eq!(
+            emitted_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "\x1b]52;c;MHgxMTEx\x07"
+        );
+        views
+            .send(View::new(&app, LogSnapshot::default(), t0))
+            .unwrap();
+
+        // Second copy bumps seq and emits once more.
+        app.copy("0x2222".to_owned(), "tx hash", t0);
+        views
+            .send(View::new(&app, LogSnapshot::default(), t0))
+            .unwrap();
+        assert_eq!(
+            emitted_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "\x1b]52;c;MHgyMjIy\x07"
+        );
+
+        drop(views);
+        renderer.join().unwrap().unwrap();
+        assert!(emitted_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn log_buffer_window_reaches_all_thousand_buffered_lines_and_clamps_offset() {
+        let buffer = LogBuffer::default();
+        for n in 0..1_005 {
+            writeln!(buffer.make_writer(), "line {n}").unwrap();
+        }
+        // Live tail (offset 0) shows the newest 10 lines.
+        let (lines, total, offset) = buffer.window(10, 0);
+        assert_eq!((total, offset), (1_000, 0));
+        assert_eq!(lines[0], "line 995");
+        assert_eq!(lines[9], "line 1004");
+
+        // Scrolling to the top clamps at 990 and exposes the oldest retained line ("line 5").
+        let (oldest, total, offset) = buffer.window(10, 5_000);
+        assert_eq!((total, offset), (1_000, 990));
+        assert_eq!(oldest[0], "line 5");
+        assert_eq!(oldest[9], "line 14");
+
+        // Intermediate offset returns the exact middle window.
+        let (mid, total, offset) = buffer.window(10, 500);
+        assert_eq!((total, offset), (1_000, 500));
+        assert_eq!(mid[0], "line 495");
+        assert_eq!(mid[9], "line 504");
+    }
+
+    #[tokio::test]
+    async fn drive_dispatches_history_immediately_on_watch_cursor_move_and_paused_h() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(Disk::open(dir.path()).unwrap());
+        let first = address!("0x3499ddf9E66b53Ca484554d5309Bf32521AAE5a7");
+        let second = address!("0x17c5185167401ed00cf5f5b2fc97d9bbfdb7d025");
+        let mut app = App::new(Network::Sepolia, 11_155_111, &[], false);
+        app.watch_list(&[first, second]);
+        app.history = Some(HistoryCache::default());
+        app.setup(None);
+        app.key_at(KeyCode::Enter.into(), now());
+        app.startup(Startup::Serving, now());
+        app.tick(now() + app::EXCITED_FOR);
+        app.health_at(100, 1, 1, now());
+        assert_eq!(app.screen, app::Screen::Watching);
+
+        let (views, mut latest) = watch::channel(View::new(&app, LogSnapshot::default(), now()));
+        let (input_tx, input) = mpsc::unbounded_channel();
+        let logs = LogBuffer::default();
+        let mut ui = Ui {
+            views,
+            app,
+            input,
+            logs: &logs,
+        };
+        let progress = watch::Sender::new(Startup::Serving);
+        let startup = progress.subscribe();
+        let (quit, quit_rx) = oneshot::channel();
+        let (_node_tx, node_rx) = oneshot::channel::<Node<chibi_node::fixture::FixturePeers>>();
+        let task = tokio::spawn(async move {
+            let _ = quit_rx.await;
+            Ok(())
+        });
+        let node_task = NodeTask {
+            task,
+            startup,
+            node: node_rx,
+            quit,
+            rpc_url: None,
+        };
+
+        // Wait for the initial read of `first` (consuming the t=0 tick), then move to `second`
+        // and verify its history loads well under the 1 s tick interval.
+        let (result, elapsed) =
+            tokio::join!(ui.drive(node_task, Session::Watch, dir.path()), async {
+                loop {
+                    latest.changed().await.unwrap();
+                    if format!("{:?}", *latest.borrow()).contains(&first.to_checksum(None))
+                        && format!("{:?}", *latest.borrow()).contains("recent activity")
+                    {
+                        break;
+                    }
+                }
+                let started = Instant::now();
+                input_tx
+                    .send(Event::Key(KeyCode::Char('j').into()))
+                    .unwrap();
+                input_tx
+                    .send(Event::Key(KeyCode::Char('h').into()))
+                    .unwrap();
+                let second_hex = second.to_checksum(None);
+                tokio::time::timeout(Duration::from_millis(500), async {
+                    loop {
+                        latest.changed().await.unwrap();
+                        let rendered = format!("{:?}", *latest.borrow());
+                        if rendered.contains(&second_hex) && rendered.contains("no history yet") {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .expect("history must dispatch immediately without waiting for the 1 s tick");
+                let elapsed = started.elapsed();
+                input_tx
+                    .send(Event::Key(KeyCode::Char('q').into()))
+                    .unwrap();
+                elapsed
+            });
+        result.unwrap();
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        assert_eq!(ui.app.watch_selected, 1);
+        assert_eq!(
+            ui.app
+                .history
+                .as_ref()
+                .and_then(|c| c.read.as_ref())
+                .map(|(addr, _)| *addr),
+            Some(second)
         );
     }
 }

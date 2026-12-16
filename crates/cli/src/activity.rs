@@ -397,6 +397,11 @@ impl fmt::Display for DetailLine {
 pub struct Entry {
     /// Which entry it is, so a selection survives a refresh.
     pub key: EntryKey,
+    /// The transaction hash, or `None` for entries outside a transaction such as withdrawals.
+    pub hash: Option<TxHash>,
+    /// The single unambiguous external non-self ETH or ERC-20 counterparty, or `None` when
+    /// flagged as bait, self-transferred, multi-movement, or not a value transfer.
+    pub counterparty: Option<Address>,
     /// Its table row.
     pub cells: Cells,
     /// Whether it holds a zero transfer out the account did not send: address-poisoning bait.
@@ -439,6 +444,7 @@ struct Movement {
     from: String,
     to: String,
     flagged: bool,
+    counterparty: Option<Address>,
 }
 
 /// The send in an entry: the fields of its [`Effect::Sent`].
@@ -502,6 +508,11 @@ fn entry(group: &[Activity], key: EntryKey, cut: bool, reader: &Reader<'_>) -> E
         .filter_map(|activity| moved_value(activity, reader))
         .collect();
     let warning = movements.iter().any(|movement| movement.flagged);
+    let counterparty = if !warning && movements.len() == 1 {
+        movements[0].counterparty
+    } else {
+        None
+    };
     let you = reader.owner.label().to_owned();
     let party = |address: Address| {
         if address == reader.account {
@@ -567,6 +578,8 @@ fn entry(group: &[Activity], key: EntryKey, cut: bool, reader: &Reader<'_>) -> E
     };
     Entry {
         key,
+        hash,
+        counterparty,
         cells,
         warning,
         detail: detail(group, hash, send.as_ref(), caller, cut, reader),
@@ -584,7 +597,12 @@ fn moved_value(activity: &Activity, reader: &Reader<'_>) -> Option<Movement> {
             short(address)
         }
     };
-    let moved = |what: String, from: Address, to: Address| {
+    let other_party = |from: Address, to: Address| match (from == account, to == account) {
+        (true, false) if !to.is_zero() => Some(to),
+        (false, true) if !from.is_zero() => Some(from),
+        (true, false) | (false, true) | (true, true) | (false, false) => None,
+    };
+    let moved = |what: String, from: Address, to: Address, counterparty: Option<Address>| {
         let sign = match (from == account, to == account) {
             (true, false) => "-",
             (false, true) => "+",
@@ -595,6 +613,7 @@ fn moved_value(activity: &Activity, reader: &Reader<'_>) -> Option<Movement> {
             from: party(from),
             to: party(to),
             flagged: false,
+            counterparty,
         }
     };
     let credit = |amount: String, from: String| Movement {
@@ -602,9 +621,12 @@ fn moved_value(activity: &Activity, reader: &Reader<'_>) -> Option<Movement> {
         from,
         to: you.to_owned(),
         flagged: false,
+        counterparty: None,
     };
     match &activity.effect {
-        Effect::Eth { from, to, amount } => Some(moved(eth(*amount), *from, *to)),
+        Effect::Eth { from, to, amount } => {
+            Some(moved(eth(*amount), *from, *to, other_party(*from, *to)))
+        }
         Effect::Token {
             token,
             from,
@@ -618,19 +640,20 @@ fn moved_value(activity: &Activity, reader: &Reader<'_>) -> Option<Movement> {
                     from: party(*from),
                     to: HIDDEN.to_owned(),
                     flagged: true,
+                    counterparty: None,
                 })
             } else {
-                Some(moved(what, *from, *to))
+                Some(moved(what, *from, *to, other_party(*from, *to)))
             }
         }
-        Effect::Nft { from, to, id, .. } => Some(moved(format!("NFT #{id}"), *from, *to)),
+        Effect::Nft { from, to, id, .. } => Some(moved(format!("NFT #{id}"), *from, *to, None)),
         Effect::Multi {
             from,
             to,
             id,
             amount,
             ..
-        } => Some(moved(format!("{amount} of #{id}"), *from, *to)),
+        } => Some(moved(format!("{amount} of #{id}"), *from, *to, None)),
         Effect::Withdrawal { validator, amount } => Some(credit(
             format!("+{}", eth(*amount)),
             format!("validator {validator}"),
@@ -646,12 +669,13 @@ fn moved_value(activity: &Activity, reader: &Reader<'_>) -> Option<Movement> {
             from: String::new(),
             to: String::new(),
             flagged: false,
+            counterparty: None,
         }),
         Effect::Sent {
             to: Some(to),
             value: Some(value),
             ..
-        } if *to == account => Some(moved(eth(*value), account, account)),
+        } if *to == account => Some(moved(eth(*value), account, account, None)),
         Effect::Sent { .. }
         | Effect::Approval { .. }
         | Effect::NftApproval { .. }
@@ -1915,5 +1939,130 @@ mod tests {
         for (activities, expected) in cases {
             assert_eq!(rows(activities, Owner::You), [expected]);
         }
+    }
+
+    #[test]
+    fn entry_hash_and_counterparty_expose_only_safe_unambiguous_external_transfers() {
+        let single = |activities: &[Activity]| -> Entry {
+            let mut list = entries(activities, false, &reader(Owner::You));
+            assert_eq!(list.len(), 1);
+            list.remove(0)
+        };
+
+        // ETH send: counterparty is recipient.
+        let eth_send = single(&[
+            sent_by_me(wei(ACCOUNT, FRIEND, 1_000_000_000)),
+            sent_by_me(sent(FRIEND, 46, 1_669_629)),
+        ]);
+        assert_eq!(eth_send.hash, Some(HASH));
+        assert_eq!(eth_send.counterparty, Some(FRIEND));
+
+        // ETH receive: counterparty is sender.
+        let eth_recv = single(&[activity(
+            At::Tx(1),
+            Some(HASH),
+            false,
+            wei(FRIEND, ACCOUNT, 1_000_000_000),
+        )]);
+        assert_eq!(eth_recv.hash, Some(HASH));
+        assert_eq!(eth_recv.counterparty, Some(FRIEND));
+
+        // ERC-20 send: counterparty is transfer recipient, never the token contract in Sent.to.
+        let token_send = single(&[
+            sent_by_me(usdc(1_000_000, ACCOUNT, FRIEND)),
+            sent_by_me(sent(SEPOLIA_USDC, 46, 1_669_629)),
+        ]);
+        assert_eq!(token_send.hash, Some(HASH));
+        assert_eq!(token_send.counterparty, Some(FRIEND));
+        assert_ne!(token_send.counterparty, Some(SEPOLIA_USDC));
+
+        // ERC-20 receive: counterparty is sender.
+        let token_recv = single(&[activity(
+            At::Tx(2),
+            Some(HASH),
+            false,
+            usdc(2_000_000, FRIEND, ACCOUNT),
+        )]);
+        assert_eq!(token_recv.hash, Some(HASH));
+        assert_eq!(token_recv.counterparty, Some(FRIEND));
+
+        // Bait zero transfer out not sent by account: warning is true and counterparty is None.
+        let bait = single(&[activity(
+            At::Tx(9),
+            Some(HASH),
+            false,
+            usdc(0, ACCOUNT, FRIEND),
+        )]);
+        assert_eq!(bait.hash, Some(HASH));
+        assert!(bait.warning);
+        assert_eq!(bait.counterparty, None);
+
+        // Multi-movement swap: counterparty is None.
+        let swap = single(&[
+            sent_by_me(wei(ACCOUNT, FRIEND, 100_000_000_000_000_000)),
+            sent_by_me(usdc(500_000_000, FRIEND, ACCOUNT)),
+            sent_by_me(sent(FRIEND, 47, 512_000_000_000_000)),
+        ]);
+        assert_eq!(swap.hash, Some(HASH));
+        assert_eq!(swap.counterparty, None);
+
+        // Self-transfers (ETH send to self, ETH log to self, ERC-20 to self): None.
+        let self_send = single(&[sent_by_me(Effect::Sent {
+            to: Some(ACCOUNT),
+            nonce: Some(44),
+            success: true,
+            fee: None,
+            value: Some(U256::from(1_000_000_000u64)),
+        })]);
+        assert_eq!(self_send.hash, Some(HASH));
+        assert_eq!(self_send.counterparty, None);
+
+        let self_token = single(&[sent_by_me(usdc(1_000_000, ACCOUNT, ACCOUNT))]);
+        assert_eq!(self_token.counterparty, None);
+
+        // Mint from zero address: None.
+        let mint = single(&[activity(
+            At::Tx(4),
+            Some(HASH),
+            false,
+            usdc(1_000_000, Address::ZERO, ACCOUNT),
+        )]);
+        assert_eq!(mint.counterparty, None);
+
+        // Approval-only, delegation-only, contract deployment: None.
+        let approval = single(&[
+            sent_by_me(Effect::Approval {
+                token: SEPOLIA_USDC,
+                owner: ACCOUNT,
+                spender: FRIEND,
+                amount: U256::MAX,
+            }),
+            sent_by_me(sent(SEPOLIA_USDC, 48, 0)),
+        ]);
+        assert_eq!(approval.hash, Some(HASH));
+        assert_eq!(approval.counterparty, None);
+
+        let deploy = single(&[sent_by_me(Effect::Sent {
+            to: None,
+            nonce: Some(49),
+            success: true,
+            fee: Some(U256::from(100)),
+            value: None,
+        })]);
+        assert_eq!(deploy.hash, Some(HASH));
+        assert_eq!(deploy.counterparty, None);
+
+        // Withdrawal: hash is None and counterparty is None.
+        let withdrawal = single(&[activity(
+            At::Post,
+            None,
+            false,
+            Effect::Withdrawal {
+                validator: 42,
+                amount: milli_eth(500),
+            },
+        )]);
+        assert_eq!(withdrawal.hash, None);
+        assert_eq!(withdrawal.counterparty, None);
     }
 }

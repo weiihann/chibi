@@ -403,8 +403,6 @@ pub struct Form {
     pub to_error: Option<String>,
     /// Why the fee is not known.
     pub fee_error: Option<String>,
-    /// The token list, while it is open over the form.
-    pub picker: Option<Picker>,
 }
 
 /// The token list opened from the token row.
@@ -460,7 +458,6 @@ impl Default for Form {
             amount_error: None,
             to_error: None,
             fee_error: None,
-            picker: None,
         }
     }
 }
@@ -644,6 +641,62 @@ impl Setup {
     }
 }
 
+/// A clipboard write requested by the user, deduplicated on the render thread by `seq`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardWrite {
+    /// Monotonically increasing sequence number for this write.
+    pub seq: u64,
+    /// Plain text to encode into an OSC-52 sequence.
+    pub text: String,
+}
+
+/// State of the bottom tracing log drawer.
+///
+/// Scroll offset and keyboard focus exist only while the drawer is open, making a focused
+/// closed drawer unrepresentable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogDrawer {
+    /// Hidden.
+    #[default]
+    Closed,
+    /// Visible at the bottom of the card.
+    Open {
+        /// Buffered lines scrolled up from the newest line (`0` = live tail).
+        offset_from_bottom: usize,
+        /// Whether keyboard navigation currently scrolls the log drawer.
+        focused: bool,
+    },
+}
+
+impl LogDrawer {
+    /// Whether the drawer is currently open.
+    pub const fn is_open(self) -> bool {
+        matches!(self, Self::Open { .. })
+    }
+
+    /// Whether keyboard navigation currently focuses the drawer.
+    pub const fn is_focused(self) -> bool {
+        matches!(self, Self::Open { focused: true, .. })
+    }
+
+    /// Lines scrolled up from the newest line, or `0` when closed.
+    pub const fn offset_from_bottom(self) -> usize {
+        match self {
+            Self::Closed => 0,
+            Self::Open {
+                offset_from_bottom, ..
+            } => offset_from_bottom,
+        }
+    }
+
+    /// Removes keyboard focus while preserving the drawer's open state and scroll offset.
+    pub const fn unfocus(&mut self) {
+        if let Self::Open { focused, .. } = self {
+            *focused = false;
+        }
+    }
+}
+
 /// What history holds for one account, ready to show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryLines {
@@ -653,13 +706,10 @@ pub struct HistoryLines {
     pub entries: Vec<activity::Entry>,
 }
 
-/// What the history pane shows over the body.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum HistoryMode {
-    /// Nothing: the pane is closed.
-    #[default]
-    Closed,
-    /// The table of entries, one selected.
+/// What the history overlay shows over the body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryView {
+    /// The table of entries, one selected in [`HistoryCache::selected`].
     List,
     /// The selected entry's details, from display row `first` on.
     Detail {
@@ -668,11 +718,65 @@ pub enum HistoryMode {
     },
 }
 
-/// The history pane, which exists only when history is on.
+/// One copyable row inside the Receive modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiveItem {
+    /// The checksummed Ethereum address (`[1]` / `c`).
+    Address,
+    /// The local JSON-RPC URL (`[2]` / `u`).
+    Rpc,
+    /// The account's primary ENS name (`[3]`).
+    Ens,
+}
+
+/// State of the Receive modal (`r`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiveModal {
+    /// The account displayed for receiving or copying.
+    pub account: Address,
+    /// The account's primary ENS name, when known.
+    pub ens_name: Option<String>,
+    /// Index into [`ReceiveModal::items`] highlighted for `Enter` copy.
+    pub selected: usize,
+}
+
+impl ReceiveModal {
+    /// Copyable items available in display order.
+    pub fn items(&self, rpc_url: Option<&str>) -> Vec<ReceiveItem> {
+        let mut items = Vec::with_capacity(3);
+        items.push(ReceiveItem::Address);
+        if rpc_url.is_some() {
+            items.push(ReceiveItem::Rpc);
+        }
+        if self.ens_name.is_some() {
+            items.push(ReceiveItem::Ens);
+        }
+        items
+    }
+}
+
+/// The single mutually exclusive overlay shown over the active screen.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HistoryPane {
-    /// What it shows.
-    pub mode: HistoryMode,
+pub enum Overlay {
+    /// No overlay open.
+    #[default]
+    None,
+    /// The token picker opened from [`Field::Token`] on [`Screen::Ready`].
+    TokenPicker(Picker),
+    /// Account history list or entry detail.
+    History(HistoryView),
+    /// Receive modal showing checksummed address, grouped checksum, RPC URL, and copy actions.
+    Receive(ReceiveModal),
+    /// Keyboard shortcut and node telemetry reference, scrolled from `scroll`.
+    Help {
+        /// The first display row shown inside the modal.
+        scroll: usize,
+    },
+}
+
+/// Pure read-only SQLite account history cache, surviving overlay close to feed recent activity.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HistoryCache {
     /// The lines last read and the account they are about; `None` before the first read.
     pub read: Option<(Address, HistoryLines)>,
     /// The index in the entries of the one selected.
@@ -683,68 +787,7 @@ pub struct HistoryPane {
     reading: bool,
 }
 
-impl HistoryPane {
-    /// In the list, Up and Down move the selection by one entry, Enter opens its details when
-    /// the entries read are about `account`, the one in view, and `h` or Esc closes the pane.
-    /// In the details, Up and Down scroll by a display row, from the first to `end`, the last
-    /// a full body can start from; Esc or Backspace goes back to the list, and `h` closes the
-    /// pane. Every other key does nothing, so none reaches the screen under the pane.
-    fn key(&mut self, key: Key, account: Option<Address>, end: usize) {
-        match self.mode {
-            HistoryMode::Closed => {}
-            HistoryMode::List => match key {
-                Key::Char('h') | Key::Esc => self.mode = HistoryMode::Closed,
-                Key::Up => self.selected = self.selected.saturating_sub(1),
-                Key::Down => {
-                    let loaded = self.entries_of(account).len();
-                    self.selected = (self.selected + 1).min(loaded.saturating_sub(1));
-                }
-                Key::Enter if !self.entries_of(account).is_empty() => {
-                    self.mode = HistoryMode::Detail { first: 0 };
-                }
-                Key::Char(_)
-                | Key::Backspace
-                | Key::Delete
-                | Key::EraseWord
-                | Key::EraseAll
-                | Key::KillToEnd
-                | Key::Enter
-                | Key::Left
-                | Key::Right
-                | Key::WordLeft
-                | Key::WordRight
-                | Key::Home
-                | Key::End => {}
-            },
-            HistoryMode::Detail { first } => match key {
-                Key::Char('h') => self.mode = HistoryMode::Closed,
-                Key::Esc | Key::Backspace => self.mode = HistoryMode::List,
-                Key::Up => {
-                    self.mode = HistoryMode::Detail {
-                        first: first.min(end).saturating_sub(1),
-                    };
-                }
-                Key::Down => {
-                    self.mode = HistoryMode::Detail {
-                        first: (first + 1).min(end),
-                    };
-                }
-                Key::Char(_)
-                | Key::Delete
-                | Key::EraseWord
-                | Key::EraseAll
-                | Key::KillToEnd
-                | Key::Enter
-                | Key::Left
-                | Key::Right
-                | Key::WordLeft
-                | Key::WordRight
-                | Key::Home
-                | Key::End => {}
-            },
-        }
-    }
-
+impl HistoryCache {
     /// The entries last read, newest first.
     fn entries(&self) -> &[activity::Entry] {
         self.read
@@ -779,10 +822,12 @@ pub struct App {
     pub registry: &'static [Token],
     /// Ticks so far, for animation.
     pub frame: u64,
-    /// Whether the log pane is open.
-    pub logs: bool,
-    /// The history pane; `None` when history is off.
-    pub history: Option<HistoryPane>,
+    /// Bottom tracing log drawer state (closed, or open with scroll offset and focus).
+    pub log_drawer: LogDrawer,
+    /// Pure read-only account history cache; `None` when history is off.
+    pub history: Option<HistoryCache>,
+    /// The active mutually exclusive overlay over the current screen.
+    pub overlay: Overlay,
     /// The password typed so far, in a buffer of [`PASSWORD_BYTES`] that is never
     /// reallocated and is wiped on unlock, on quit and on drop.
     pub password: SecretInput,
@@ -801,8 +846,8 @@ pub struct App {
     /// The run's watched addresses in config order, with their balances at the latest
     /// snapshot.
     pub watched: Vec<(Address, Balances)>,
-    /// The index in `watched` of the first address Watching shows.
-    pub watch_first: usize,
+    /// The index in `watched` of the selected address on Watching.
+    pub watch_selected: usize,
     /// The sender's balances.
     pub balances: Balances,
     /// Live verified head, peer, pinning, and JSON-RPC telemetry.
@@ -819,6 +864,8 @@ pub struct App {
     pub sending: Option<Sending>,
     /// A typed notice or expiring toast shown above the footer.
     pub notice: Option<Notice>,
+    /// Latest requested OSC-52 clipboard write, deduplicated by `seq` on the render thread.
+    pub pending_clipboard: Option<ClipboardWrite>,
     /// The wallet being set up.
     pub setup: Setup,
     /// Active terminal colour capability; 24-bit pixel cats draw only under TrueColor.
@@ -830,6 +877,11 @@ pub struct App {
     /// The last display row the open details may start from, as the control loop last
     /// measured it; 0 when no details show.
     detail_end: usize,
+    /// The last display row the open Help modal may start from.
+    help_end: usize,
+    /// Maximum `offset_from_bottom` for the open log drawer.
+    log_end: usize,
+    clipboard_seq: u64,
     quit_armed: bool,
     address_back: Screen,
     balances_asked: Option<(u64, usize)>,
@@ -853,8 +905,16 @@ impl App {
             chain_id,
             registry,
             frame: 0,
-            logs,
+            log_drawer: if logs {
+                LogDrawer::Open {
+                    offset_from_bottom: 0,
+                    focused: false,
+                }
+            } else {
+                LogDrawer::Closed
+            },
             history: None,
+            overlay: Overlay::None,
             password: SecretInput::with_capacity(PASSWORD_BYTES),
             keystore: None,
             unlock_origin: UnlockOrigin::Direct,
@@ -863,7 +923,7 @@ impl App {
             waiting: WaitCounts::default(),
             sender: None,
             watched: Vec::new(),
-            watch_first: 0,
+            watch_selected: 0,
             balances: Balances::default(),
             telemetry: NodeTelemetry::default(),
             form: Form::default(),
@@ -872,6 +932,7 @@ impl App {
             review: None,
             sending: None,
             notice: None,
+            pending_clipboard: None,
             quit_armed: false,
             address_back: Screen::Unlock,
             setup: Setup::new(),
@@ -885,8 +946,42 @@ impl App {
             width: 0,
             height: 0,
             detail_end: 0,
+            help_end: 0,
+            log_end: 0,
+            clipboard_seq: 0,
             entered: None,
         }
+    }
+
+    /// Requests an OSC-52 clipboard write and displays a 3 s confirmation toast.
+    pub fn copy(&mut self, text: String, label: &str, now: Instant) {
+        self.clipboard_seq += 1;
+        self.pending_clipboard = Some(ClipboardWrite {
+            seq: self.clipboard_seq,
+            text,
+        });
+        self.notice = Some(Notice::toast(
+            NoticeKind::Success,
+            format!("copied {label}"),
+            now,
+        ));
+    }
+
+    /// Opens `overlay`, automatically unfocusing the log drawer while keeping its scroll offset.
+    fn open_overlay(&mut self, overlay: Overlay) {
+        self.log_drawer.unfocus();
+        self.overlay = overlay;
+    }
+
+    /// Toggles the bottom log drawer open (at live tail, unfocused) or closed.
+    fn toggle_logs(&mut self) {
+        self.log_drawer = match self.log_drawer {
+            LogDrawer::Closed => LogDrawer::Open {
+                offset_from_bottom: 0,
+                focused: false,
+            },
+            LogDrawer::Open { .. } => LogDrawer::Closed,
+        };
     }
 
     /// Advances the animation frame counter without running screen timers.
@@ -926,11 +1021,16 @@ impl App {
 
     /// Whether pressing `Esc` on the current screen dismisses a visible [`Notice`].
     pub fn can_dismiss_notice(&self) -> bool {
-        matches!(
-            self.screen,
-            Screen::Ready | Screen::Watching | Screen::Paused | Screen::Waiting | Screen::Excited
-        ) && !self.history_shown()
-            && !(self.screen == Screen::Ready && self.form.picker.is_some())
+        matches!(self.overlay, Overlay::None)
+            && !self.log_drawer.is_focused()
+            && matches!(
+                self.screen,
+                Screen::Ready
+                    | Screen::Watching
+                    | Screen::Paused
+                    | Screen::Waiting
+                    | Screen::Excited
+            )
     }
 
     /// The earliest instant at which a pending debounce window, Excited timer, or notice toast
@@ -996,7 +1096,11 @@ impl App {
             Screen::Waiting => Some(Pose::Dozing),
             Screen::Excited => Some(Pose::Excited),
             Screen::Paused => Some(Pose::Drowsy),
-            Screen::Ready | Screen::Watching if self.width >= SIDE_CAT_COLUMNS => Some(Pose::Idle),
+            Screen::Ready | Screen::Watching
+                if self.width >= SIDE_CAT_COLUMNS && matches!(self.overlay, Overlay::None) =>
+            {
+                Some(Pose::Idle)
+            }
             Screen::Sending => match self.sending.as_ref().map(|sending| &sending.state) {
                 Some(SendState::Succeeded) => Some(Pose::Happy),
                 Some(SendState::Failed) => Some(Pose::Sad),
@@ -1076,7 +1180,9 @@ impl App {
                 self.watched.push((address, Balances::default()));
             }
         }
-        self.watch_first = self.watch_first.min(self.watched.len().saturating_sub(1));
+        self.watch_selected = self
+            .watch_selected
+            .min(self.watched.len().saturating_sub(1));
     }
 
     /// Whether the session watches without a wallet: past setup and unlock with no sender.
@@ -1084,40 +1190,66 @@ impl App {
         self.sender.is_none() && !self.screen.is_setup() && !matches!(self.screen, Screen::Unlock)
     }
 
+    /// The active account in view and its primary ENS name, if known: the unlocked wallet, or
+    /// the selected watched account while watching.
+    pub fn active_account(&self) -> Option<(Address, Option<String>)> {
+        if let Some(sender) = self.sender {
+            return Some((sender, self.balances.name.clone()));
+        }
+        self.watched
+            .get(self.watch_selected)
+            .map(|(address, balances)| (*address, balances.name.clone()))
+    }
+
     /// The account the history pane is about: the wallet's own, or while watching, the
-    /// address first in view.
+    /// selected watched address.
     pub fn history_account(&self) -> Option<Address> {
         self.sender.or_else(|| {
             self.watched
-                .get(self.watch_first)
+                .get(self.watch_selected)
                 .map(|(address, _)| *address)
         })
     }
 
-    /// Whether `h` opens the history pane on the screen up: history is on, no text field
-    /// takes the key, and the screen has a body the pane can replace.
+    /// Whether `h` opens the history overlay on the screen up: history is on, no free-text
+    /// field takes the key, and the screen supports history (including [`Screen::Paused`]).
     pub fn history_key(&self) -> bool {
         self.history.is_some()
             && !self.typing_recipient()
-            && !(self.screen == Screen::Ready && self.form.picker.is_some())
+            && !matches!(self.overlay, Overlay::TokenPicker(_))
             && matches!(
                 self.screen,
-                Screen::Ready | Screen::Watching | Screen::Sending
+                Screen::Ready | Screen::Watching | Screen::Paused | Screen::Sending
             )
     }
 
-    /// What the history pane shows over the body: [`HistoryMode::Closed`] too when history is
-    /// off or the screen up has no body for it.
-    pub fn history_mode(&self) -> HistoryMode {
-        match &self.history {
-            Some(pane) if self.history_key() => pane.mode,
-            Some(_) | None => HistoryMode::Closed,
+    /// The open [`HistoryView`], or `None` when history is off or closed.
+    pub const fn history_view(&self) -> Option<HistoryView> {
+        match (&self.history, &self.overlay) {
+            (Some(_), Overlay::History(view)) => Some(*view),
+            _ => None,
         }
     }
 
-    /// Whether the history pane is open over the body.
-    pub fn history_shown(&self) -> bool {
-        self.history_mode() != HistoryMode::Closed
+    /// Whether the history overlay is currently open over the body.
+    pub const fn history_shown(&self) -> bool {
+        self.history_view().is_some()
+    }
+
+    /// The selected history entry when loaded entries match [`App::history_account`].
+    pub fn selected_history_entry(&self) -> Option<&activity::Entry> {
+        let account = self.history_account();
+        let cache = self.history.as_ref()?;
+        cache.entries_of(account).get(cache.selected)
+    }
+
+    /// Whether `s` on `History(Detail)` can safely prefill the send form with the entry's
+    /// counterparty: wallet mode only, never on bait rows or missing counterparties.
+    pub fn can_send_to_counterparty(&self) -> bool {
+        self.sender.is_some()
+            && self
+                .selected_history_entry()
+                .is_some_and(|entry| !entry.warning && entry.counterparty.is_some())
     }
 
     /// Stores the last display row the open details may start from, which Up and Down
@@ -1126,18 +1258,37 @@ impl App {
         self.detail_end = end;
     }
 
+    /// Stores the last display row the open Help modal may start from.
+    pub fn set_help_end(&mut self, end: usize) {
+        self.help_end = end;
+        if let Overlay::Help { scroll } = &mut self.overlay {
+            *scroll = (*scroll).min(end);
+        }
+    }
+
+    /// Stores the maximum scroll offset from bottom for the open log drawer.
+    pub fn set_log_end(&mut self, end: usize) {
+        self.log_end = end;
+        if let LogDrawer::Open {
+            offset_from_bottom, ..
+        } = &mut self.log_drawer
+        {
+            *offset_from_bottom = (*offset_from_bottom).min(end);
+        }
+    }
+
     /// The account to read history for, marking it asked: while history shows, in the pane
     /// or under the form or the watch list, and no read is outstanding, when `due` (the
     /// balances refresh) or the account in view is not the one last asked for.
     pub fn history_request(&mut self, due: bool) -> Option<Address> {
         let account = self.history_account()?;
         let shown = self.history_shown() || matches!(self.screen, Screen::Ready | Screen::Watching);
-        let pane = self.history.as_mut()?;
-        if !shown || pane.reading || !due && pane.asked == Some(account) {
+        let cache = self.history.as_mut()?;
+        if !shown || cache.reading || !due && cache.asked == Some(account) {
             return None;
         }
-        pane.asked = Some(account);
-        pane.reading = true;
+        cache.asked = Some(account);
+        cache.reading = true;
         Some(account)
     }
 
@@ -1145,27 +1296,30 @@ impl App {
     /// The selection stays on the entry it was on. When that entry is gone it stays at its
     /// index, within the entries read, and open details go back to the list.
     pub fn history_read(&mut self, account: Address, lines: Option<HistoryLines>) {
-        let Some(pane) = &mut self.history else {
+        let Some(cache) = &mut self.history else {
             return;
         };
-        pane.reading = false;
+        cache.reading = false;
         let Some(lines) = lines else {
             return;
         };
-        let same = pane.read.as_ref().is_some_and(|(read, _)| *read == account);
+        let same = cache
+            .read
+            .as_ref()
+            .is_some_and(|(read, _)| *read == account);
         let key = same
-            .then(|| pane.entries().get(pane.selected).map(|entry| entry.key))
+            .then(|| cache.entries().get(cache.selected).map(|entry| entry.key))
             .flatten();
         let found = key.and_then(|key| lines.entries.iter().position(|entry| entry.key == key));
-        pane.selected = match found {
+        cache.selected = match found {
             Some(at) => at,
-            None if same => pane.selected.min(lines.entries.len().saturating_sub(1)),
+            None if same => cache.selected.min(lines.entries.len().saturating_sub(1)),
             None => 0,
         };
-        if found.is_none() && matches!(pane.mode, HistoryMode::Detail { .. }) {
-            pane.mode = HistoryMode::List;
+        if found.is_none() && matches!(self.overlay, Overlay::History(HistoryView::Detail { .. })) {
+            self.overlay = Overlay::History(HistoryView::List);
         }
-        pane.read = Some((account, lines));
+        cache.read = Some((account, lines));
     }
 
     /// Opens the setup menu, for a run that names no keystore, on the watch choice when the
@@ -1331,8 +1485,8 @@ impl App {
             }
             Screen::Ready | Screen::Watching | Screen::Paused => {
                 self.screen = self.form_screen();
-                if self.screen != Screen::Ready {
-                    self.form.picker = None;
+                if self.screen != Screen::Ready && matches!(self.overlay, Overlay::TokenPicker(_)) {
+                    self.overlay = Overlay::None;
                 }
             }
             Screen::Menu
@@ -1999,46 +2153,142 @@ impl App {
         if self.screen.is_setup() {
             return self.setup_key(key, ctrl_c);
         }
-        let picking = self.screen == Screen::Ready && self.form.picker.is_some();
+        let picking = matches!(self.overlay, Overlay::TokenPicker(_));
         let typing = self.typing_recipient();
         if ctrl_c || (!picking && !typing && key == Some(Key::Char('q'))) {
             return self.quit();
         }
         self.quit_armed = false;
         let key = key?;
-        if picking {
-            self.picker_key(key, now);
+        if key == Key::F1 {
+            if matches!(self.overlay, Overlay::Help { .. }) {
+                self.overlay = Overlay::None;
+            } else {
+                self.open_overlay(Overlay::Help { scroll: 0 });
+            }
             return None;
         }
-        if !typing && key == Key::Char('l') {
-            self.logs = !self.logs;
+        if key == Key::CtrlL {
+            self.toggle_logs();
             return None;
         }
-        let (account, end) = (self.history_account(), self.detail_end);
-        if self.history_key()
-            && let Some(pane) = &mut self.history
-        {
-            if pane.mode != HistoryMode::Closed {
-                pane.key(key, account, end);
+        match self.overlay {
+            Overlay::TokenPicker(_) => {
+                self.picker_key(key, now);
                 return None;
             }
-            if key == Key::Char('h') {
-                pane.mode = HistoryMode::List;
-                pane.selected = 0;
-                pane.asked = None;
+            Overlay::Help { .. } => {
+                self.help_key(key);
                 return None;
             }
+            Overlay::Receive(_) => {
+                self.receive_key(key, now);
+                return None;
+            }
+            Overlay::History(_) => {
+                self.history_overlay_key(key, now);
+                return None;
+            }
+            Overlay::None => {}
         }
-        if !typing
-            && key == Key::Char('t')
-            && self.sending.is_some()
-            && matches!(
-                self.screen,
-                Screen::Ready | Screen::Watching | Screen::Paused
-            )
-        {
-            self.screen = Screen::Sending;
+        if self.log_drawer.is_focused() {
+            self.log_drawer_key(key);
             return None;
+        }
+        if !typing {
+            match key {
+                Key::Char('l') => {
+                    self.toggle_logs();
+                    return None;
+                }
+                Key::Char('L') => {
+                    self.log_drawer = match self.log_drawer {
+                        LogDrawer::Closed => LogDrawer::Open {
+                            offset_from_bottom: 0,
+                            focused: true,
+                        },
+                        LogDrawer::Open {
+                            offset_from_bottom,
+                            focused,
+                        } => LogDrawer::Open {
+                            offset_from_bottom,
+                            focused: !focused,
+                        },
+                    };
+                    return None;
+                }
+                Key::Char('?') => {
+                    self.open_overlay(Overlay::Help { scroll: 0 });
+                    return None;
+                }
+                Key::Char('r')
+                    if matches!(
+                        self.screen,
+                        Screen::Ready | Screen::Watching | Screen::Paused | Screen::Sending
+                    ) =>
+                {
+                    if let Some((account, ens_name)) = self.active_account() {
+                        self.open_overlay(Overlay::Receive(ReceiveModal {
+                            account,
+                            ens_name,
+                            selected: 0,
+                        }));
+                    }
+                    return None;
+                }
+                Key::Char('h') if self.history_key() => {
+                    if let Some(cache) = &mut self.history {
+                        cache.selected = 0;
+                        cache.asked = None;
+                    }
+                    self.open_overlay(Overlay::History(HistoryView::List));
+                    return None;
+                }
+                Key::Char('c') => {
+                    if self.copy_context(now) {
+                        return None;
+                    }
+                }
+                Key::Char('e') if self.screen == Screen::Sending => {
+                    if let Some(sending) = &self.sending
+                        && matches!(sending.state, SendState::Succeeded | SendState::Failed)
+                        && let Some(hash) = sending.hash
+                    {
+                        self.copy(self.explorer.tx_url(hash), "explorer URL", now);
+                        return None;
+                    }
+                }
+                Key::Char('t')
+                    if self.sending.is_some()
+                        && matches!(
+                            self.screen,
+                            Screen::Ready | Screen::Watching | Screen::Paused
+                        ) =>
+                {
+                    self.screen = Screen::Sending;
+                    return None;
+                }
+                Key::Char(_)
+                | Key::Backspace
+                | Key::Delete
+                | Key::EraseWord
+                | Key::EraseAll
+                | Key::KillToEnd
+                | Key::Enter
+                | Key::Esc
+                | Key::Up
+                | Key::Down
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Left
+                | Key::Right
+                | Key::WordLeft
+                | Key::WordRight
+                | Key::Home
+                | Key::End
+                | Key::F1
+                | Key::CtrlL => {}
+            }
         }
         if key == Key::Esc && self.can_dismiss_notice() && self.notice.is_some() {
             self.notice = None;
@@ -2072,6 +2322,378 @@ impl App {
         }
     }
 
+    /// Contextual `c` copy shortcut when no overlay is open. Returns whether anything copied.
+    fn copy_context(&mut self, now: Instant) -> bool {
+        match self.screen {
+            Screen::Ready | Screen::Watching | Screen::Paused => {
+                let Some((account, _)) = self.active_account() else {
+                    return false;
+                };
+                self.copy(account.to_checksum(None), "address", now);
+                true
+            }
+            Screen::Sending => {
+                let Some(hash) = self.sending.as_ref().and_then(|s| s.hash) else {
+                    return false;
+                };
+                self.copy(hash.to_string(), "tx hash", now);
+                true
+            }
+            Screen::Menu
+            | Screen::Backup
+            | Screen::Confirm
+            | Screen::Import
+            | Screen::Existing
+            | Screen::Password
+            | Screen::WatchAddress
+            | Screen::Unlock
+            | Screen::Waiting
+            | Screen::Excited
+            | Screen::Review => false,
+        }
+    }
+
+    /// Keys while [`Overlay::Help`] is open.
+    fn help_key(&mut self, key: Key) {
+        let end = self.help_end;
+        let Overlay::Help { scroll } = &mut self.overlay else {
+            return;
+        };
+        match key {
+            Key::Char('?') | Key::Esc => self.overlay = Overlay::None,
+            Key::Char('l') => self.toggle_logs(),
+            Key::Up | Key::Char('k') => *scroll = (*scroll).min(end).saturating_sub(1),
+            Key::Down | Key::Char('j') => *scroll = (*scroll).saturating_add(1).min(end),
+            Key::PageUp => *scroll = (*scroll).min(end).saturating_sub(10),
+            Key::PageDown => *scroll = (*scroll).saturating_add(10).min(end),
+            Key::Home | Key::Char('g') => *scroll = 0,
+            Key::End | Key::Char('G') => *scroll = end,
+            Key::Char(_)
+            | Key::Backspace
+            | Key::Delete
+            | Key::EraseWord
+            | Key::EraseAll
+            | Key::KillToEnd
+            | Key::Enter
+            | Key::Left
+            | Key::Right
+            | Key::WordLeft
+            | Key::WordRight
+            | Key::F1
+            | Key::CtrlL => {}
+        }
+    }
+
+    /// Keys while [`Overlay::Receive`] is open.
+    fn receive_key(&mut self, key: Key, now: Instant) {
+        let rpc_url = self.telemetry.rpc_url.clone();
+        let Overlay::Receive(modal) = &mut self.overlay else {
+            return;
+        };
+        let items = modal.items(rpc_url.as_deref());
+        let copy_item = |item: ReceiveItem,
+                         account: Address,
+                         ens: Option<String>,
+                         rpc: Option<String>|
+         -> Option<(String, &'static str)> {
+            match item {
+                ReceiveItem::Address => Some((account.to_checksum(None), "address")),
+                ReceiveItem::Rpc => rpc.map(|url| (url, "RPC URL")),
+                ReceiveItem::Ens => ens.map(|name| (name, "ENS name")),
+            }
+        };
+        let (account, ens_name, selected) = (modal.account, modal.ens_name.clone(), modal.selected);
+        match key {
+            Key::Char('r') | Key::Esc => self.overlay = Overlay::None,
+            Key::Char('l') => self.toggle_logs(),
+            Key::Char('?') => self.open_overlay(Overlay::Help { scroll: 0 }),
+            Key::Up | Key::Char('k') => {
+                modal.selected = modal.selected.saturating_sub(1);
+            }
+            Key::Down | Key::Char('j') => {
+                modal.selected = (modal.selected + 1).min(items.len().saturating_sub(1));
+            }
+            Key::Home | Key::Char('g') => modal.selected = 0,
+            Key::End | Key::Char('G') => modal.selected = items.len().saturating_sub(1),
+            Key::Char('1' | 'c') => {
+                if let Some((text, label)) =
+                    copy_item(ReceiveItem::Address, account, ens_name, rpc_url)
+                {
+                    self.copy(text, label, now);
+                }
+            }
+            Key::Char('2' | 'u') => {
+                if let Some((text, label)) = copy_item(ReceiveItem::Rpc, account, ens_name, rpc_url)
+                {
+                    self.copy(text, label, now);
+                }
+            }
+            Key::Char('3') => {
+                if let Some((text, label)) = copy_item(ReceiveItem::Ens, account, ens_name, rpc_url)
+                {
+                    self.copy(text, label, now);
+                }
+            }
+            Key::Enter => {
+                if let Some(&item) = items.get(selected.min(items.len().saturating_sub(1)))
+                    && let Some((text, label)) = copy_item(item, account, ens_name, rpc_url)
+                {
+                    self.copy(text, label, now);
+                }
+            }
+            Key::Char(_)
+            | Key::Backspace
+            | Key::Delete
+            | Key::EraseWord
+            | Key::EraseAll
+            | Key::KillToEnd
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Left
+            | Key::Right
+            | Key::WordLeft
+            | Key::WordRight
+            | Key::F1
+            | Key::CtrlL => {}
+        }
+    }
+
+    /// Keys while [`Overlay::History`] is open.
+    fn history_overlay_key(&mut self, key: Key, now: Instant) {
+        if key == Key::Char('l') {
+            self.toggle_logs();
+            return;
+        }
+        if key == Key::Char('?') {
+            self.open_overlay(Overlay::Help { scroll: 0 });
+            return;
+        }
+        let Overlay::History(view) = self.overlay else {
+            return;
+        };
+        let account = self.history_account();
+        match view {
+            HistoryView::List => match key {
+                Key::Char('h') | Key::Esc => self.overlay = Overlay::None,
+                Key::Up | Key::Char('k') => {
+                    if let Some(cache) = &mut self.history {
+                        cache.selected = cache.selected.saturating_sub(1);
+                    }
+                }
+                Key::Down | Key::Char('j') => {
+                    if let Some(cache) = &mut self.history {
+                        let loaded = cache.entries_of(account).len();
+                        cache.selected = (cache.selected + 1).min(loaded.saturating_sub(1));
+                    }
+                }
+                Key::PageUp => {
+                    if let Some(cache) = &mut self.history {
+                        cache.selected = cache.selected.saturating_sub(10);
+                    }
+                }
+                Key::PageDown => {
+                    if let Some(cache) = &mut self.history {
+                        let loaded = cache.entries_of(account).len();
+                        cache.selected = cache
+                            .selected
+                            .saturating_add(10)
+                            .min(loaded.saturating_sub(1));
+                    }
+                }
+                Key::Home | Key::Char('g') => {
+                    if let Some(cache) = &mut self.history {
+                        cache.selected = 0;
+                    }
+                }
+                Key::End | Key::Char('G') => {
+                    if let Some(cache) = &mut self.history {
+                        let loaded = cache.entries_of(account).len();
+                        cache.selected = loaded.saturating_sub(1);
+                    }
+                }
+                Key::Enter => {
+                    if self
+                        .history
+                        .as_ref()
+                        .is_some_and(|cache| !cache.entries_of(account).is_empty())
+                    {
+                        self.overlay = Overlay::History(HistoryView::Detail { first: 0 });
+                    }
+                }
+                Key::Char('c') => {
+                    if let Some(hash) = self.selected_history_entry().and_then(|entry| entry.hash) {
+                        self.copy(hash.to_string(), "tx hash", now);
+                    }
+                }
+                Key::Char(_)
+                | Key::Backspace
+                | Key::Delete
+                | Key::EraseWord
+                | Key::EraseAll
+                | Key::KillToEnd
+                | Key::Left
+                | Key::Right
+                | Key::WordLeft
+                | Key::WordRight
+                | Key::F1
+                | Key::CtrlL => {}
+            },
+            HistoryView::Detail { first } => {
+                let end = self.detail_end;
+                match key {
+                    Key::Char('h') => self.overlay = Overlay::None,
+                    Key::Esc | Key::Backspace => {
+                        self.overlay = Overlay::History(HistoryView::List);
+                    }
+                    Key::Up | Key::Char('k') => {
+                        self.overlay = Overlay::History(HistoryView::Detail {
+                            first: first.min(end).saturating_sub(1),
+                        });
+                    }
+                    Key::Down | Key::Char('j') => {
+                        self.overlay = Overlay::History(HistoryView::Detail {
+                            first: first.saturating_add(1).min(end),
+                        });
+                    }
+                    Key::PageUp => {
+                        self.overlay = Overlay::History(HistoryView::Detail {
+                            first: first.min(end).saturating_sub(10),
+                        });
+                    }
+                    Key::PageDown => {
+                        self.overlay = Overlay::History(HistoryView::Detail {
+                            first: first.saturating_add(10).min(end),
+                        });
+                    }
+                    Key::Home | Key::Char('g') => {
+                        self.overlay = Overlay::History(HistoryView::Detail { first: 0 });
+                    }
+                    Key::End | Key::Char('G') => {
+                        self.overlay = Overlay::History(HistoryView::Detail { first: end });
+                    }
+                    Key::Char('c') => {
+                        if let Some(hash) =
+                            self.selected_history_entry().and_then(|entry| entry.hash)
+                        {
+                            self.copy(hash.to_string(), "tx hash", now);
+                        }
+                    }
+                    Key::Char('e') => {
+                        if let Some(hash) =
+                            self.selected_history_entry().and_then(|entry| entry.hash)
+                        {
+                            self.copy(self.explorer.tx_url(hash), "explorer URL", now);
+                        }
+                    }
+                    Key::Char('s') => {
+                        if self.sender.is_some()
+                            && let Some(addr) = self
+                                .selected_history_entry()
+                                .filter(|entry| !entry.warning)
+                                .and_then(|entry| entry.counterparty)
+                        {
+                            self.form.to.set(addr.to_checksum(None));
+                            self.form.amount_error = None;
+                            self.form.to_error = None;
+                            self.form.fee_error = None;
+                            self.form.field = Field::Amount;
+                            self.overlay = Overlay::None;
+                            self.screen = self.form_screen();
+                            if self.screen == Screen::Ready {
+                                self.sync_resolve(now, Duration::ZERO);
+                                self.sync_quote(now, Duration::ZERO);
+                            }
+                        }
+                    }
+                    Key::Char(_)
+                    | Key::Delete
+                    | Key::EraseWord
+                    | Key::EraseAll
+                    | Key::KillToEnd
+                    | Key::Enter
+                    | Key::Left
+                    | Key::Right
+                    | Key::WordLeft
+                    | Key::WordRight
+                    | Key::F1
+                    | Key::CtrlL => {}
+                }
+            }
+        }
+    }
+
+    /// Keys while the bottom [`LogDrawer`] has keyboard focus.
+    fn log_drawer_key(&mut self, key: Key) {
+        let end = self.log_end;
+        match key {
+            Key::Char('l') => self.log_drawer = LogDrawer::Closed,
+            Key::Esc | Key::Char('L') => self.log_drawer.unfocus(),
+            Key::Char('?') => self.open_overlay(Overlay::Help { scroll: 0 }),
+            Key::Up | Key::Char('k') => {
+                if let LogDrawer::Open {
+                    offset_from_bottom, ..
+                } = &mut self.log_drawer
+                {
+                    *offset_from_bottom = (*offset_from_bottom).min(end).saturating_add(1).min(end);
+                }
+            }
+            Key::Down | Key::Char('j') => {
+                if let LogDrawer::Open {
+                    offset_from_bottom, ..
+                } = &mut self.log_drawer
+                {
+                    *offset_from_bottom = (*offset_from_bottom).min(end).saturating_sub(1);
+                }
+            }
+            Key::PageUp => {
+                if let LogDrawer::Open {
+                    offset_from_bottom, ..
+                } = &mut self.log_drawer
+                {
+                    *offset_from_bottom =
+                        (*offset_from_bottom).min(end).saturating_add(10).min(end);
+                }
+            }
+            Key::PageDown => {
+                if let LogDrawer::Open {
+                    offset_from_bottom, ..
+                } = &mut self.log_drawer
+                {
+                    *offset_from_bottom = (*offset_from_bottom).min(end).saturating_sub(10);
+                }
+            }
+            Key::Home | Key::Char('g') => {
+                if let LogDrawer::Open {
+                    offset_from_bottom, ..
+                } = &mut self.log_drawer
+                {
+                    *offset_from_bottom = end;
+                }
+            }
+            Key::End | Key::Char('G') => {
+                if let LogDrawer::Open {
+                    offset_from_bottom, ..
+                } = &mut self.log_drawer
+                {
+                    *offset_from_bottom = 0;
+                }
+            }
+            Key::Char(_)
+            | Key::Backspace
+            | Key::Delete
+            | Key::EraseWord
+            | Key::EraseAll
+            | Key::KillToEnd
+            | Key::Enter
+            | Key::Left
+            | Key::Right
+            | Key::WordLeft
+            | Key::WordRight
+            | Key::F1
+            | Key::CtrlL => {}
+        }
+    }
+
     /// Handles bracketed paste text on the active text or secret input, flushing quotes and
     /// ENS resolution immediately.
     pub fn paste(&mut self, text: &str, now: Instant) {
@@ -2101,12 +2723,15 @@ impl App {
             },
             Screen::Ready => {
                 self.quit_armed = false;
-                if self.history_shown() {
+                if matches!(
+                    self.overlay,
+                    Overlay::History(_) | Overlay::Receive(_) | Overlay::Help { .. }
+                ) {
                     return;
                 }
-                if self.form.picker.is_some() {
+                if matches!(self.overlay, Overlay::TokenPicker(_)) {
                     let assets = self.assets();
-                    if let Some(picker) = self.form.picker.as_mut()
+                    if let Overlay::TokenPicker(picker) = &mut self.overlay
                         && picker.filter.paste(text, |_| true)
                         && let Some(&first) = picker.matches(&assets).first()
                     {
@@ -2148,13 +2773,18 @@ impl App {
         }
     }
 
-    /// Scrolls Watching by one address, up to showing only the last.
+    /// Moves the Watching selection cursor across the watched accounts.
     fn watching_key(&mut self, key: Key) {
+        let last = self.watched.len().saturating_sub(1);
         match key {
-            Key::Up => self.watch_first = self.watch_first.saturating_sub(1),
-            Key::Down => {
-                self.watch_first = (self.watch_first + 1).min(self.watched.len().saturating_sub(1));
+            Key::Up | Key::Char('k') => self.watch_selected = self.watch_selected.saturating_sub(1),
+            Key::Down | Key::Char('j') => self.watch_selected = (self.watch_selected + 1).min(last),
+            Key::PageUp => self.watch_selected = self.watch_selected.saturating_sub(10),
+            Key::PageDown => {
+                self.watch_selected = self.watch_selected.saturating_add(10).min(last);
             }
+            Key::Home | Key::Char('g') => self.watch_selected = 0,
+            Key::End | Key::Char('G') => self.watch_selected = last,
             Key::Char(_)
             | Key::Backspace
             | Key::Delete
@@ -2167,14 +2797,17 @@ impl App {
             | Key::Right
             | Key::WordLeft
             | Key::WordRight
-            | Key::Home
-            | Key::End => {}
+            | Key::F1
+            | Key::CtrlL => {}
         }
     }
 
     /// Whether the recipient field takes every typed character, `q`, `l` and `h` included.
     pub fn typing_recipient(&self) -> bool {
-        self.screen == Screen::Ready && self.form.picker.is_none() && self.form.field == Field::To
+        self.screen == Screen::Ready
+            && matches!(self.overlay, Overlay::None)
+            && !self.log_drawer.is_focused()
+            && self.form.field == Field::To
     }
 
     fn unlock_key(&mut self, key: Option<Key>, ctrl_c: bool, tab: bool) -> Option<Action> {
@@ -2336,7 +2969,11 @@ impl App {
             | Key::WordLeft
             | Key::WordRight
             | Key::Home
-            | Key::End => {}
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::F1
+            | Key::CtrlL => {}
         }
         None
     }
@@ -2494,7 +3131,9 @@ impl App {
         let in_flight = self.sending.as_ref().is_some_and(Sending::in_flight);
         if in_flight && !self.quit_armed {
             self.quit_armed = true;
-            self.form.picker = None;
+            if matches!(self.overlay, Overlay::TokenPicker(_)) {
+                self.overlay = Overlay::None;
+            }
             self.notice = Some(Notice::persistent(NoticeKind::Warn, QUIT_WARNING));
             return None;
         }
@@ -2552,20 +3191,20 @@ impl App {
                 Field::Token => {}
             },
             Key::Enter if self.form.field == Field::Token => {
-                self.form.picker = Some(Picker {
+                self.open_overlay(Overlay::TokenPicker(Picker {
                     filter: TextInput::new(),
                     highlighted: self.form.asset,
-                });
+                }));
             }
             Key::Enter => self.submit_at(now),
-            Key::Esc => {}
+            Key::Esc | Key::PageUp | Key::PageDown | Key::F1 | Key::CtrlL => {}
         }
     }
 
     /// A key while the token list is open: every printable character edits the filter.
     fn picker_key(&mut self, key: Key, now: Instant) {
         let assets = self.assets();
-        let Some(picker) = self.form.picker.as_mut() else {
+        let Overlay::TokenPicker(picker) = &mut self.overlay else {
             return;
         };
         let matches = picker.matches(&assets);
@@ -2598,13 +3237,14 @@ impl App {
             }
             Key::Enter => {
                 if let Some(&asset) = matches.get(at) {
-                    self.form.picker = None;
+                    self.overlay = Overlay::None;
                     self.form.choose(asset);
                     self.form.field = Field::Amount;
                     self.sync_quote(now, Duration::ZERO);
                 }
             }
-            Key::Esc => self.form.picker = None,
+            Key::Esc => self.overlay = Overlay::None,
+            Key::PageUp | Key::PageDown | Key::F1 | Key::CtrlL => {}
         }
     }
 
@@ -2640,12 +3280,16 @@ impl App {
             | Key::Enter
             | Key::Up
             | Key::Down
+            | Key::PageUp
+            | Key::PageDown
             | Key::Left
             | Key::Right
             | Key::WordLeft
             | Key::WordRight
             | Key::Home
-            | Key::End => None,
+            | Key::End
+            | Key::F1
+            | Key::CtrlL => None,
         }
     }
 
@@ -2833,22 +3477,27 @@ enum Key {
     Esc,
     Up,
     Down,
+    PageUp,
+    PageDown,
     Left,
     Right,
     WordLeft,
     WordRight,
     Home,
     End,
+    F1,
+    CtrlL,
 }
 
 impl Key {
     /// The key a terminal key event means here: Tab moves like Down; Ctrl+H is Backspace
-    /// (crossterm decodes the ^H byte some terminals send for Backspace as Ctrl+H); Ctrl+W,
-    /// Alt+Backspace and Ctrl+Backspace erase a word; Ctrl+U clears the field; Ctrl+K erases
-    /// to end of line; Ctrl+A/Home and Ctrl+E/End jump to ends; Ctrl+D/Delete deletes forward;
-    /// Ctrl/Alt+Left/Right and Alt+B/Alt+F jump by word. `None` for keys the TUI ignores,
-    /// among them every other character typed with Ctrl but not Alt (Ctrl+Alt is how AltGr
-    /// characters arrive, so those type).
+    /// (crossterm decodes the ^H byte some terminals send for Backspace as Ctrl+H); Ctrl+L
+    /// toggles the log drawer; Ctrl+W, Alt+Backspace and Ctrl+Backspace erase a word; Ctrl+U
+    /// clears the field; Ctrl+K erases to end of line; Ctrl+A/Home and Ctrl+E/End jump to
+    /// ends; Ctrl+D/Delete deletes forward; Ctrl/Alt+Left/Right and Alt+B/Alt+F jump by word;
+    /// F1 toggles Help everywhere post-unlock. `None` for keys the TUI ignores, among them
+    /// every other character typed with Ctrl but not Alt (Ctrl+Alt is how AltGr characters
+    /// arrive, so those type).
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "crossterm has many keys the TUI ignores"
@@ -2862,6 +3511,7 @@ impl Key {
             KeyCode::Char('e') if ctrl && !alt => Self::End,
             KeyCode::Char('h') if ctrl && !alt => Self::Backspace,
             KeyCode::Char('k') if ctrl && !alt => Self::KillToEnd,
+            KeyCode::Char('l') if ctrl && !alt => Self::CtrlL,
             KeyCode::Char('u') if ctrl && !alt => Self::EraseAll,
             KeyCode::Char('w') if ctrl && !alt => Self::EraseWord,
             KeyCode::Char(_) if ctrl && !alt => return None,
@@ -2873,6 +3523,9 @@ impl Key {
             KeyCode::Delete => Self::Delete,
             KeyCode::Home => Self::Home,
             KeyCode::End => Self::End,
+            KeyCode::PageUp => Self::PageUp,
+            KeyCode::PageDown => Self::PageDown,
+            KeyCode::F(1) => Self::F1,
             KeyCode::Enter => Self::Enter,
             KeyCode::Esc => Self::Esc,
             KeyCode::Up | KeyCode::BackTab => Self::Up,
@@ -2915,7 +3568,15 @@ fn edit_text(input: &mut TextInput, key: Key, accepts: impl Fn(char) -> bool) ->
             input.insert(c);
             true
         }
-        Key::Char(_) | Key::Enter | Key::Esc | Key::Up | Key::Down => false,
+        Key::Char(_)
+        | Key::Enter
+        | Key::Esc
+        | Key::Up
+        | Key::Down
+        | Key::PageUp
+        | Key::PageDown
+        | Key::F1
+        | Key::CtrlL => false,
         Key::Backspace => input.backspace(),
         Key::Delete => input.delete(),
         Key::EraseWord => input.erase_word(),
@@ -2974,7 +3635,16 @@ fn edit_secret(input: &mut SecretInput, key: Key) -> bool {
             input.move_end();
             false
         }
-        Key::WordLeft | Key::WordRight | Key::Enter | Key::Esc | Key::Up | Key::Down => false,
+        Key::WordLeft
+        | Key::WordRight
+        | Key::Enter
+        | Key::Esc
+        | Key::Up
+        | Key::Down
+        | Key::PageUp
+        | Key::PageDown
+        | Key::F1
+        | Key::CtrlL => false,
     }
 }
 
@@ -3923,14 +4593,17 @@ mod tests {
         assert_eq!(app.form.field, Field::To);
         assert_eq!(press(&mut app, KeyCode::Char('q')), None);
         assert_eq!(press(&mut app, KeyCode::Char('l')), None);
-        assert_eq!((app.form.to.as_str(), app.logs), ("ql", false));
+        assert_eq!(
+            (app.form.to.as_str(), app.log_drawer.is_open()),
+            ("ql", false)
+        );
         assert_eq!(
             app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Some(Action::Quit)
         );
         press(&mut app, KeyCode::Up);
         assert_eq!(press(&mut app, KeyCode::Char('l')), None);
-        assert!(app.logs);
+        assert!(app.log_drawer.is_open());
         assert_eq!(press(&mut app, KeyCode::Char('q')), Some(Action::Quit));
     }
 
@@ -4098,9 +4771,18 @@ mod tests {
         app
     }
 
+    fn picker_ref(app: &App) -> Option<&Picker> {
+        match &app.overlay {
+            Overlay::TokenPicker(picker) => Some(picker),
+            Overlay::None | Overlay::History(_) | Overlay::Receive(_) | Overlay::Help { .. } => {
+                None
+            }
+        }
+    }
+
     fn picker(app: &App) -> Option<(&str, usize)> {
         let assets = app.assets();
-        app.form.picker.as_ref().map(|picker| {
+        picker_ref(app).map(|picker| {
             (
                 picker.filter.as_str(),
                 picker.position(&picker.matches(&assets)),
@@ -4130,7 +4812,7 @@ mod tests {
         let mut app = picking();
         typed(&mut app, "us");
         let assets = app.assets();
-        let matches = app.form.picker.as_ref().map(|p| p.matches(&assets));
+        let matches = picker_ref(&app).map(|p| p.matches(&assets));
         assert_eq!(matches, Some(vec![Asset::Token(USDC)]));
         assert_eq!(press(&mut app, KeyCode::Enter), None);
         assert_eq!(
@@ -4153,7 +4835,10 @@ mod tests {
         let mut app = picking();
         assert_eq!(press(&mut app, KeyCode::Char('q')), None);
         assert_eq!(press(&mut app, KeyCode::Char('l')), None);
-        assert_eq!((picker(&app), app.logs), (Some(("ql", 0)), false));
+        assert_eq!(
+            (picker(&app), app.log_drawer.is_open()),
+            (Some(("ql", 0)), false)
+        );
         press(&mut app, KeyCode::Down);
         assert_eq!(press(&mut app, KeyCode::Esc), None);
         assert_eq!(
@@ -4170,7 +4855,7 @@ mod tests {
         assert_eq!(picker(&app), Some(("us", 0)));
         assert_eq!(app.key(ctrl('u')), None);
         let assets = app.assets();
-        let picker = app.form.picker.as_ref().unwrap();
+        let picker = picker_ref(&app).unwrap();
         assert_eq!(picker.filter.as_str(), "");
         assert_eq!(picker.matches(&assets), assets);
         assert_eq!(picker.highlighted, Asset::Eth);
@@ -4220,11 +4905,14 @@ mod tests {
             keys(&mut app);
         }
         assert_eq!((app.form.amount.as_str(), app.form.to.as_str()), ("", ""));
-        assert!(!app.logs);
+        assert!(!app.log_drawer.is_open());
 
         let mut app = picking();
         keys(&mut app);
-        assert_eq!((picker(&app), app.logs), (Some(("", 2)), false));
+        assert_eq!(
+            (picker(&app), app.log_drawer.is_open()),
+            (Some(("", 2)), false)
+        );
         assert_eq!(app.key(ctrl('c')), Some(Action::Quit));
     }
 
@@ -4512,9 +5200,9 @@ mod tests {
     fn l_toggles_the_log_pane_and_ctrl_c_quits() {
         let mut app = ready(Network::Sepolia);
         press(&mut app, KeyCode::Char('l'));
-        assert!(app.logs);
+        assert!(app.log_drawer.is_open());
         press(&mut app, KeyCode::Char('l'));
-        assert!(!app.logs);
+        assert!(!app.log_drawer.is_open());
         assert_eq!(
             app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Some(Action::Quit)
@@ -5018,7 +5706,7 @@ mod tests {
         app.health(102, 1);
         assert_eq!(app.screen, Screen::Watching);
         assert_eq!(press(&mut app, KeyCode::Char('l')), None);
-        assert!(app.logs);
+        assert!(app.log_drawer.is_open());
         assert_eq!(press(&mut app, KeyCode::Char('q')), Some(Action::Quit));
     }
 
@@ -5091,14 +5779,12 @@ mod tests {
     }
 
     fn with_history(mut app: App) -> App {
-        app.history = Some(HistoryPane::default());
+        app.history = Some(HistoryCache::default());
         app
     }
 
     fn history_open(app: &App) -> bool {
-        app.history
-            .as_ref()
-            .is_some_and(|pane| pane.mode != HistoryMode::Closed)
+        app.history_shown()
     }
 
     /// The entry of block `number`, with three detail lines.
@@ -5109,6 +5795,8 @@ mod tests {
                 at: chibi_core::history::At::Tx(0),
                 nth: 0,
             },
+            hash: Some(TxHash::with_last_byte(u8::try_from(number % 256).unwrap())),
+            counterparty: Some(parse_address(BOB).unwrap()),
             cells: activity::Cells {
                 block: number.to_string(),
                 ..activity::Cells::default()
@@ -5189,7 +5877,7 @@ mod tests {
         assert_eq!(selected(&app), Some(2));
         press(&mut app, KeyCode::Up);
         assert_eq!(selected(&app), Some(1));
-        assert_eq!(app.watch_first, 0);
+        assert_eq!(app.watch_selected, 0);
     }
 
     #[test]
@@ -5265,8 +5953,8 @@ mod tests {
         assert_eq!(ready(Network::Sepolia).history_request(true), None);
     }
 
-    fn mode(app: &App) -> Option<HistoryMode> {
-        app.history.as_ref().map(|pane| pane.mode)
+    fn mode(app: &App) -> Option<HistoryView> {
+        app.history_view()
     }
 
     #[test]
@@ -5282,28 +5970,28 @@ mod tests {
             }),
         );
         press(&mut app, KeyCode::Enter);
-        assert_eq!(mode(&app), Some(HistoryMode::List));
+        assert_eq!(mode(&app), Some(HistoryView::List));
 
         app.history_request(true);
         app.history_read(WEIHAN, Some(history_lines(3)));
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
-        assert_eq!(mode(&app), Some(HistoryMode::Detail { first: 0 }));
+        assert_eq!(mode(&app), Some(HistoryView::Detail { first: 0 }));
         press(&mut app, KeyCode::Esc);
         assert_eq!(
             (mode(&app), selected(&app)),
-            (Some(HistoryMode::List), Some(1))
+            (Some(HistoryView::List), Some(1))
         );
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Backspace);
         assert_eq!(
             (mode(&app), selected(&app)),
-            (Some(HistoryMode::List), Some(1))
+            (Some(HistoryView::List), Some(1))
         );
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('h'));
-        assert_eq!(mode(&app), Some(HistoryMode::Closed));
-        assert_eq!(app.watch_first, 0);
+        assert_eq!(mode(&app), None);
+        assert_eq!(app.watch_selected, 0);
     }
 
     #[test]
@@ -5317,7 +6005,7 @@ mod tests {
         press(&mut app, KeyCode::Char('h'));
         assert_eq!(app.history_account(), Some(SENDER));
         press(&mut app, KeyCode::Enter);
-        assert_eq!(mode(&app), Some(HistoryMode::List));
+        assert_eq!(mode(&app), Some(HistoryView::List));
     }
 
     #[test]
@@ -5348,19 +6036,19 @@ mod tests {
         app.history_read(WEIHAN, Some(history_of(13, 10)));
         assert_eq!(
             (mode(&app), selected(&app)),
-            (Some(HistoryMode::Detail { first: 0 }), Some(2))
+            (Some(HistoryView::Detail { first: 0 }), Some(2))
         );
         app.history_request(true);
         app.history_read(WEIHAN, Some(history_of(13, 11)));
         assert_eq!(
             (mode(&app), selected(&app)),
-            (Some(HistoryMode::Detail { first: 0 }), Some(2))
+            (Some(HistoryView::Detail { first: 0 }), Some(2))
         );
         app.history_request(true);
         app.history_read(WEIHAN, Some(history_of(14, 13)));
         assert_eq!(
             (mode(&app), selected(&app)),
-            (Some(HistoryMode::List), Some(1))
+            (Some(HistoryView::List), Some(1))
         );
     }
 
@@ -5384,13 +6072,13 @@ mod tests {
         assert_eq!(app.history_request(false), Some(SENDER));
         app.history_read(SENDER, Some(history_lines(2)));
         press(&mut app, KeyCode::Enter);
-        assert_eq!(mode(&app), Some(HistoryMode::Detail { first: 0 }));
+        assert_eq!(mode(&app), Some(HistoryView::Detail { first: 0 }));
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Backspace);
-        assert_eq!(mode(&app), Some(HistoryMode::List));
+        assert_eq!(mode(&app), Some(HistoryView::List));
         press(&mut app, KeyCode::Backspace);
         press(&mut app, KeyCode::Char('h'));
-        assert_eq!(mode(&app), Some(HistoryMode::Closed));
+        assert_eq!(mode(&app), None);
         assert_eq!(
             (app.screen, &app.form, &app.sending),
             (Screen::Sending, &form, &sending)
@@ -5407,7 +6095,7 @@ mod tests {
         assert_eq!(app.history_request(false), Some(SENDER));
         app.history_read(SENDER, Some(history_lines(2)));
         press(&mut app, KeyCode::Esc);
-        assert_eq!(mode(&app), Some(HistoryMode::Closed));
+        assert_eq!(mode(&app), None);
         assert_eq!(
             (app.screen, &app.form, &app.sending),
             (Screen::Sending, &form, &sending)
@@ -5415,9 +6103,9 @@ mod tests {
         press(&mut app, KeyCode::Char('h'));
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Esc);
-        assert_eq!(mode(&app), Some(HistoryMode::List));
+        assert_eq!(mode(&app), Some(HistoryView::List));
         press(&mut app, KeyCode::Esc);
-        assert_eq!(mode(&app), Some(HistoryMode::Closed));
+        assert_eq!(mode(&app), None);
         assert_eq!(
             (app.screen, &app.form, &app.sending),
             (Screen::Sending, &form, &sending)
@@ -5438,7 +6126,7 @@ mod tests {
             }),
         );
         press(&mut app, KeyCode::Enter);
-        assert_eq!(mode(&app), Some(HistoryMode::List));
+        assert_eq!(mode(&app), Some(HistoryView::List));
         assert_eq!(
             (app.screen, &app.form, &app.sending),
             (Screen::Sending, &form, &sending)
@@ -5552,7 +6240,7 @@ mod tests {
         app.form.field = Field::Token;
         press(&mut app, KeyCode::Enter);
         app.paste("tk\n", now);
-        let picker = app.form.picker.as_ref().unwrap();
+        let picker = picker_ref(&app).unwrap();
         assert_eq!(picker.filter.as_str(), "tk");
         assert_eq!(picker.highlighted, Asset::Token(TKN));
         press(&mut app, KeyCode::Esc);
@@ -5842,10 +6530,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('t'));
         assert_eq!(app.screen, Screen::Ready);
-        assert_eq!(
-            app.form.picker.as_ref().map(|p| p.filter.as_str()),
-            Some("t")
-        );
+        assert_eq!(picker_ref(&app).map(|p| p.filter.as_str()), Some("t"));
         press(&mut app, KeyCode::Esc);
 
         // On Field::Amount, t jumps back to Sending.
@@ -5921,5 +6606,375 @@ mod tests {
         assert!(app.notice.is_some());
         assert_eq!(press(&mut app, KeyCode::Esc), None);
         assert_eq!(app.notice, None);
+    }
+
+    #[test]
+    fn receive_modal_copies_address_rpc_and_ens_with_shortcuts_and_cursor() {
+        let mut app = ready(Network::Sepolia);
+        let t0 = Instant::now();
+        app.telemetry.rpc_url = Some("http://127.0.0.1:8545".to_owned());
+        app.balances_at(
+            Balances {
+                name: Some("weihan.eth".to_owned()),
+                ..app.balances.clone()
+            },
+            t0,
+        );
+
+        app.key_at(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), t0);
+        assert_eq!(
+            app.overlay,
+            Overlay::Receive(ReceiveModal {
+                account: SENDER,
+                ens_name: Some("weihan.eth".to_owned()),
+                selected: 0,
+            })
+        );
+
+        // [1] / c copies checksummed address and bumps seq + sets 3s toast.
+        app.key_at(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE), t0);
+        assert_eq!(
+            app.pending_clipboard,
+            Some(ClipboardWrite {
+                seq: 1,
+                text: SENDER.to_checksum(None),
+            })
+        );
+        assert_eq!(
+            app.notice.as_ref().map(|n| (n.kind, n.text.as_str())),
+            Some((NoticeKind::Success, "copied address"))
+        );
+
+        // [2] / u copies RPC URL.
+        app.key_at(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), t0);
+        assert_eq!(
+            app.pending_clipboard,
+            Some(ClipboardWrite {
+                seq: 2,
+                text: "http://127.0.0.1:8545".to_owned(),
+            })
+        );
+
+        // [3] copies ENS name.
+        app.key_at(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE), t0);
+        assert_eq!(
+            app.pending_clipboard,
+            Some(ClipboardWrite {
+                seq: 3,
+                text: "weihan.eth".to_owned(),
+            })
+        );
+
+        // j / Down + Enter copies selected row.
+        app.key_at(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), t0);
+        app.key_at(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), t0);
+        assert_eq!(
+            app.pending_clipboard,
+            Some(ClipboardWrite {
+                seq: 4,
+                text: "http://127.0.0.1:8545".to_owned(),
+            })
+        );
+
+        // r or Esc closes Receive.
+        app.key_at(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), t0);
+        assert_eq!(app.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn help_modal_opens_with_question_mark_and_f1_including_from_to_field_and_scrolls() {
+        let mut app = ready(Network::Sepolia);
+        app.form.field = Field::To;
+        // '?' types into Field::To rather than opening Help; F1 opens Help everywhere.
+        press(&mut app, KeyCode::Char('?'));
+        assert_eq!(app.form.to.as_str(), "?");
+        assert_eq!(app.overlay, Overlay::None);
+
+        press(&mut app, KeyCode::F(1));
+        assert_eq!(app.overlay, Overlay::Help { scroll: 0 });
+        app.set_help_end(15);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.overlay, Overlay::Help { scroll: 1 });
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.overlay, Overlay::Help { scroll: 11 });
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.overlay, Overlay::Help { scroll: 15 });
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.overlay, Overlay::Help { scroll: 0 });
+        press(&mut app, KeyCode::F(1));
+        assert_eq!(app.overlay, Overlay::None);
+
+        // On non-To field, '?' opens and closes Help.
+        app.form.field = Field::Amount;
+        press(&mut app, KeyCode::Char('?'));
+        assert_eq!(app.overlay, Overlay::Help { scroll: 0 });
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.overlay, Overlay::None);
+    }
+
+    #[test]
+    fn log_drawer_scrolls_preserves_offset_on_unfocus_and_unfocuses_when_overlay_opens() {
+        let mut app = ready(Network::Sepolia);
+        assert_eq!(app.log_drawer, LogDrawer::Closed);
+
+        // L opens closed drawer and focuses it.
+        press(&mut app, KeyCode::Char('L'));
+        assert_eq!(
+            app.log_drawer,
+            LogDrawer::Open {
+                offset_from_bottom: 0,
+                focused: true,
+            }
+        );
+        app.set_log_end(990);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.log_drawer.offset_from_bottom(), 1);
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.log_drawer.offset_from_bottom(), 11);
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.log_drawer.offset_from_bottom(), 990);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.log_drawer.offset_from_bottom(), 989);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.log_drawer.offset_from_bottom(), 979);
+
+        // Esc unfocuses while preserving offset_from_bottom.
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(
+            app.log_drawer,
+            LogDrawer::Open {
+                offset_from_bottom: 979,
+                focused: false,
+            }
+        );
+
+        // Re-focus with L, then open Help -> drawer unfocuses while preserving offset.
+        press(&mut app, KeyCode::Char('L'));
+        assert!(app.log_drawer.is_focused());
+        press(&mut app, KeyCode::Char('?'));
+        assert_eq!(app.overlay, Overlay::Help { scroll: 0 });
+        assert_eq!(
+            app.log_drawer,
+            LogDrawer::Open {
+                offset_from_bottom: 979,
+                focused: false,
+            }
+        );
+        press(&mut app, KeyCode::Esc);
+
+        // End / G jumps back to live tail (0), Ctrl+L closes drawer.
+        press(&mut app, KeyCode::Char('L'));
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.log_drawer.offset_from_bottom(), 0);
+        app.key(ctrl('l'));
+        assert_eq!(app.log_drawer, LogDrawer::Closed);
+    }
+
+    #[test]
+    fn watching_cursor_updates_history_account_copy_and_receive() {
+        let addrs: Vec<Address> = (1..=15).map(Address::with_last_byte).collect();
+        let mut app = with_history(watching_setup(&addrs));
+        press(&mut app, KeyCode::Enter);
+        let t0 = Instant::now();
+        app.startup(Startup::Serving, t0);
+        app.tick(t0 + EXCITED_FOR);
+        app.health(100, 1);
+
+        assert_eq!(app.watch_selected, 0);
+        assert_eq!(app.history_account(), Some(addrs[0]));
+        assert_eq!(app.history_request(false), Some(addrs[0]));
+        app.history_read(addrs[0], Some(history_lines(2)));
+
+        // j, PgDn, G, g move watch_selected and immediately retarget history_request(false).
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.watch_selected, 1);
+        assert_eq!(app.history_account(), Some(addrs[1]));
+        assert_eq!(app.history_request(false), Some(addrs[1]));
+        app.history_read(addrs[1], Some(history_lines(1)));
+
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.watch_selected, 11);
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.watch_selected, 14);
+        assert_eq!(app.history_account(), Some(addrs[14]));
+
+        // c copies selected address; r opens Receive for selected address.
+        app.key_at(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), t0);
+        assert_eq!(
+            app.pending_clipboard.as_ref().map(|w| w.text.as_str()),
+            Some(addrs[14].to_checksum(None).as_str())
+        );
+        app.key_at(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), t0);
+        assert_eq!(
+            app.overlay,
+            Overlay::Receive(ReceiveModal {
+                account: addrs[14],
+                ens_name: None,
+                selected: 0,
+            })
+        );
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.watch_selected, 0);
+    }
+
+    #[test]
+    fn history_opens_while_paused_and_supports_vim_and_page_navigation() {
+        let mut app = with_history(ready(Network::Sepolia));
+        app.health(101, 0);
+        assert_eq!(app.screen, Screen::Paused);
+
+        // h opens History directly while Paused and requests SQLite read immediately.
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.overlay, Overlay::History(HistoryView::List));
+        assert_eq!(app.history_request(false), Some(SENDER));
+        app.history_read(SENDER, Some(history_lines(25)));
+
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(selected(&app), Some(1));
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(selected(&app), Some(11));
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(selected(&app), Some(24));
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(selected(&app), Some(0));
+
+        press(&mut app, KeyCode::Enter);
+        app.set_detail_end(20);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(
+            app.overlay,
+            Overlay::History(HistoryView::Detail { first: 1 })
+        );
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(
+            app.overlay,
+            Overlay::History(HistoryView::Detail { first: 11 })
+        );
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(
+            app.overlay,
+            Overlay::History(HistoryView::Detail { first: 20 })
+        );
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(
+            app.overlay,
+            Overlay::History(HistoryView::Detail { first: 0 })
+        );
+    }
+
+    #[test]
+    fn detail_c_e_s_shortcuts_work_and_bait_or_watch_mode_blocks_s() {
+        let t0 = Instant::now();
+        let hash = b256!("0x1111111111111111111111111111111111111111111111111111111111111111");
+        let friend = parse_address(BOB).unwrap();
+        let mut normal = entry(10);
+        normal.hash = Some(hash);
+        normal.counterparty = Some(friend);
+
+        let mut bait = entry(9);
+        bait.hash = Some(hash);
+        bait.warning = true;
+        bait.counterparty = None;
+
+        let mut app = with_history(ready(Network::Sepolia));
+        app.form.amount_error = Some("stale".to_owned());
+        app.form.to_error = Some("stale".to_owned());
+        app.form.fee_error = Some("stale".to_owned());
+        press(&mut app, KeyCode::Char('h'));
+        app.history_request(false);
+        app.history_read(
+            SENDER,
+            Some(HistoryLines {
+                coverage: "history".to_owned(),
+                entries: vec![normal.clone(), bait],
+            }),
+        );
+
+        // c in List copies selected tx hash.
+        app.key_at(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), t0);
+        assert_eq!(
+            app.pending_clipboard.as_ref().map(|w| w.text.as_str()),
+            Some(hash.to_string().as_str())
+        );
+
+        // Enter bait row -> s must be ignored and can_send_to_counterparty is false.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.can_send_to_counterparty());
+        app.key_at(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), t0);
+        assert_eq!(
+            app.overlay,
+            Overlay::History(HistoryView::Detail { first: 0 })
+        );
+        assert_eq!(app.form.to.as_str(), "");
+
+        // Go back to normal row -> c copies hash, e copies explorer URL, s prefills Ready form.
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.can_send_to_counterparty());
+
+        app.key_at(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), t0);
+        assert_eq!(
+            app.pending_clipboard.as_ref().map(|w| w.text.as_str()),
+            Some(app.explorer.tx_url(hash).as_str())
+        );
+
+        app.key_at(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), t0);
+        assert_eq!(app.overlay, Overlay::None);
+        assert_eq!(app.screen, Screen::Ready);
+        assert_eq!(app.form.to.as_str(), friend.to_checksum(None));
+        assert_eq!(app.form.field, Field::Amount);
+        assert_eq!(errors(&app), [None, None, None]);
+
+        // In watch-only mode, s is blocked even on a normal entry with counterparty.
+        let mut watch = with_history(watching());
+        press(&mut watch, KeyCode::Char('h'));
+        watch.history_request(false);
+        watch.history_read(
+            WEIHAN,
+            Some(HistoryLines {
+                coverage: "history".to_owned(),
+                entries: vec![normal],
+            }),
+        );
+        press(&mut watch, KeyCode::Enter);
+        assert!(!watch.can_send_to_counterparty());
+        watch.key_at(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), t0);
+        assert_eq!(
+            watch.overlay,
+            Overlay::History(HistoryView::Detail { first: 0 })
+        );
+        assert_eq!(watch.screen, Screen::Watching);
+    }
+
+    #[test]
+    fn sending_c_copies_hash_and_e_copies_explorer_only_when_verified() {
+        let t0 = Instant::now();
+        let hash = b256!("0x2222222222222222222222222222222222222222222222222222222222222222");
+        let mut app = ready(Network::Sepolia);
+        submit(&mut app, "1", BOB, Ok(FEE));
+        press(&mut app, KeyCode::Char('y'));
+        app.sent_at(Ok(hash), t0);
+        assert_eq!(app.screen, Screen::Sending);
+
+        // Pending: c copies hash, e does nothing (unverified).
+        app.key_at(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), t0);
+        assert_eq!(
+            app.pending_clipboard.as_ref().map(|w| w.text.as_str()),
+            Some(hash.to_string().as_str())
+        );
+        let seq = app.pending_clipboard.as_ref().unwrap().seq;
+        app.key_at(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), t0);
+        assert_eq!(app.pending_clipboard.as_ref().unwrap().seq, seq);
+
+        // Verified Succeeded: e copies explorer URL.
+        app.tracked_at(Tracked::Receipt { success: true }, t0);
+        app.key_at(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), t0);
+        assert_eq!(
+            app.pending_clipboard.as_ref().map(|w| w.text.as_str()),
+            Some(app.explorer.tx_url(hash).as_str())
+        );
     }
 }

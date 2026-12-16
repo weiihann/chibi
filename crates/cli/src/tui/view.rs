@@ -5,7 +5,7 @@ use std::fmt::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use alloy_primitives::U256;
+use alloy_primitives::{Address, U256};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::Style;
@@ -13,8 +13,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
 
 use super::app::{
-    App, BACKUP_WARNING, Choice, Entry, Field, HistoryMode, NoticeKind, PAUSED, ResolveState,
-    SIDE_CAT_COLUMNS, Screen, SendState, Sending, UnlockOrigin, show,
+    App, BACKUP_WARNING, Choice, ClipboardWrite, Entry, Field, HistoryView, NoticeKind, Overlay,
+    PAUSED, ReceiveItem, ReceiveModal, ResolveState, SIDE_CAT_COLUMNS, Screen, SendState, Sending,
+    UnlockOrigin, show,
 };
 use super::cat::{self, Pose};
 use super::input::{SecretInput, TextInput};
@@ -166,6 +167,55 @@ struct NoticeView {
     dismissible: bool,
 }
 
+/// Window of buffered tracing lines for the open log drawer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogSnapshot {
+    /// Visible lines, oldest first.
+    pub lines: Vec<String>,
+    /// Total lines currently held in the log buffer.
+    pub total: usize,
+    /// Clamped lines scrolled up from the newest line (`0` = live tail).
+    pub offset_from_bottom: usize,
+}
+
+impl LogSnapshot {
+    /// Slices `all` into a window of at most `visible` lines, `offset_from_bottom` lines above
+    /// the newest line.
+    #[cfg(test)]
+    pub fn from_slice(all: &[String], visible: usize, offset_from_bottom: usize) -> Self {
+        let total = all.len();
+        let max_offset = total.saturating_sub(visible);
+        let clamped = offset_from_bottom.min(max_offset);
+        let end = total.saturating_sub(clamped);
+        let start = end.saturating_sub(visible);
+        Self {
+            lines: all[start..end].to_vec(),
+            total,
+            offset_from_bottom: clamped,
+        }
+    }
+}
+
+/// Rendered log drawer state carried by [`View`].
+#[derive(Clone, Debug)]
+struct LogView {
+    snapshot: LogSnapshot,
+    focused: bool,
+}
+
+/// A centered modal drawn over the active body.
+#[derive(Clone, Debug)]
+enum Modal {
+    Receive {
+        lines: Vec<Line<'static>>,
+        bottom: &'static str,
+    },
+    Help {
+        rows: Vec<Row>,
+        scroll: usize,
+    },
+}
+
 /// What the screen shows, built from the [`App`] on the control loop and drawn on the render
 /// thread. Passwords and typed secrets are already masked; the one secret it can hold is the
 /// new recovery phrase on Backup, gone with the next view sent.
@@ -175,13 +225,14 @@ pub struct View {
     header: Line<'static>,
     chrome: CardChrome,
     body: Body,
+    modal: Option<Modal>,
     /// The keys the footer names, packed into rows when drawn.
-    keys: &'static [KeyHint],
-    /// Whether the footer names `h history` before `l logs`.
-    history_key: bool,
+    keys: Vec<KeyHint>,
     notice: Option<NoticeView>,
-    /// The tail of the log buffer, oldest first, while the log pane is open.
-    logs: Option<Vec<String>>,
+    /// Buffered log window and focus state while the log drawer is open.
+    logs: Option<LogView>,
+    /// Latest requested OSC-52 clipboard write, deduplicated by `seq` on the render thread.
+    clipboard: Option<ClipboardWrite>,
 }
 
 /// What the body shows.
@@ -206,12 +257,12 @@ enum Body {
         title: &'static str,
         lines: Vec<Line<'static>>,
     },
-    /// The watched addresses, scrolled by address, drawn as a page: Watching.
+    /// The watched addresses, viewport scroll derived from `selected`: Watching.
     Watch {
         /// One row per watched address.
         addresses: Vec<Row>,
-        /// The index in `addresses` of the first shown.
-        first: usize,
+        /// The index in `addresses` of the selected address.
+        selected: usize,
         /// The rows under the addresses.
         after: Vec<Row>,
         /// The idle cat's frame, drawn right of the list where it fits.
@@ -222,7 +273,7 @@ enum Body {
     /// The history pane: `head` from the top left, then the table, scrolled so its selected
     /// row shows.
     History { head: Vec<Row>, table: Table },
-    /// One entry's details under a blank row: the display rows of `rows` from display row
+    /// One entry's details under a top/counter row: the display rows of `rows` from display row
     /// `first` on, scrolled no further than the last row showing at the bottom.
     Detail { rows: Vec<Row>, first: usize },
 }
@@ -462,12 +513,13 @@ fn fit(text: &str, width: usize, right: bool, pad: bool) -> String {
     }
 }
 
-/// A watch list laid out for a body of a given width.
+/// A watch list laid out for a body of a given width, deriving its viewport scroll from
+/// `selected`.
 struct WatchList {
     /// Each address's lines and the body rows they take.
     addresses: Vec<(Vec<Line<'static>>, usize)>,
-    /// The index in `addresses` of the first shown.
-    first: usize,
+    /// The index in `addresses` of the selected address.
+    selected: usize,
     /// The lines under the addresses.
     after: Vec<Line<'static>>,
     /// The body rows `after` takes.
@@ -475,8 +527,9 @@ struct WatchList {
 }
 
 impl WatchList {
-    /// `addresses` from `first` and `after` laid out for a body `width` columns wide.
-    fn new(addresses: Vec<Row>, first: usize, after: Vec<Row>, width: u16) -> Self {
+    /// `addresses` with `selected` highlighted and `after` laid out for a body `width` columns
+    /// wide.
+    fn new(addresses: Vec<Row>, selected: usize, after: Vec<Row>, width: u16) -> Self {
         let lay_out = |rows: Vec<Row>| {
             let mut lines = Vec::new();
             for row in rows {
@@ -487,7 +540,7 @@ impl WatchList {
                 .line_count(width);
             (lines, height)
         };
-        let first = first.min(addresses.len());
+        let selected = selected.min(addresses.len().saturating_sub(1));
         let addresses = addresses
             .into_iter()
             .map(|row| lay_out(vec![row]))
@@ -495,27 +548,25 @@ impl WatchList {
         let (after, after_rows) = lay_out(after);
         Self {
             addresses,
-            first,
+            selected,
             after,
             after_rows,
         }
     }
 
-    /// What a body `height` rows tall shows: the end of the addresses shown, then whether
-    /// it shows `↓ N more`, the top row and `after`. Normally the addresses that fit between
-    /// the top row and `after`, less a row for `↓ N more` when some below do not. When the
-    /// first shown does not fit so, it is shown anyway, clipped at the bottom, and the rest
-    /// fill what room is left: addresses that fit whole, `↓ N more`, the top row, `after`.
-    fn shown(&self, height: u16) -> (usize, bool, bool, bool) {
+    /// What a body `height` rows tall shows starting from `first`: the end of the addresses
+    /// shown, then whether it shows `↓ N more`, the top row and `after`.
+    fn shown_from(&self, first: usize, height: u16) -> (usize, bool, bool, bool) {
         let len = self.addresses.len();
+        let first = first.min(len);
         let room = usize::from(height).saturating_sub(1 + self.after_rows);
-        let rest = &self.addresses[self.first..];
+        let rest = &self.addresses[first..];
         if rest.iter().map(|(_, rows)| rows).sum::<usize>() <= room {
             return (len, false, true, true);
         }
         let room = room.saturating_sub(1);
         let mut used = 0;
-        let mut end = self.first;
+        let mut end = first;
         for (_, rows) in rest {
             if used + rows > room {
                 break;
@@ -523,12 +574,12 @@ impl WatchList {
             used += rows;
             end += 1;
         }
-        if end > self.first {
+        if end > first {
             return (end, end < len, true, true);
         }
         let mut room = usize::from(height);
         for (_, rows) in rest {
-            if end > self.first && *rows > room {
+            if end > first && *rows > room {
                 break;
             }
             room = room.saturating_sub(*rows);
@@ -541,17 +592,23 @@ impl WatchList {
         (end, down, top, self.after_rows <= room)
     }
 
-    /// Whether a body `height` rows tall hides some address.
-    fn scrolls(&self, height: u16) -> bool {
-        self.first > 0 || self.shown(height).0 < self.addresses.len()
+    /// The smallest viewport start `first <= selected` that keeps `selected` visible in `height`.
+    fn first_for(&self, height: u16) -> usize {
+        if self.addresses.is_empty() {
+            return 0;
+        }
+        (0..=self.selected)
+            .find(|&first| self.shown_from(first, height).0 > self.selected)
+            .unwrap_or(self.selected)
     }
 
     /// The page rows for a body `height` rows tall: a dim `↑ N more` (else a blank row), the
     /// addresses shown, a dim `↓ N more` when some below are hidden, then `after`.
     fn rows(mut self, height: u16, theme: Theme) -> Vec<Row> {
         let dim = theme.muted();
-        let (first, len) = (self.first, self.addresses.len());
-        let (end, down, top, after) = self.shown(height);
+        let len = self.addresses.len();
+        let first = self.first_for(height);
+        let (end, down, top, after) = self.shown_from(first, height);
         let mut rows = Vec::new();
         if top {
             rows.push(Row::Text(if first > 0 {
@@ -596,13 +653,14 @@ enum Row {
     Form {
         label: Span<'static>,
         values: Vec<Span<'static>>,
+        base: Style,
     },
 }
 
 impl Row {
     /// Pushes its lines for a body `width` columns wide.
     fn lay_out(self, width: usize, lines: &mut Vec<Line<'static>>) {
-        let (label, values) = match self {
+        let (label, values, base) = match self {
             Self::Text(line) => return lines.push(line),
             Self::Hanging(text, style) => {
                 return lines.extend(
@@ -625,16 +683,23 @@ impl Row {
                     width,
                 ));
             }
-            Self::Form { label, values } => (label, values),
+            Self::Form {
+                label,
+                values,
+                base,
+            } => (label, values, base),
         };
         let mut line = Line::from(label);
         let indent = line.width();
         for (at, value) in values.into_iter().enumerate() {
             if at > 0 {
                 if line.width() + VALUE_GAP.len() + value.width() <= width {
-                    line.push_span(VALUE_GAP);
+                    line.push_span(Span::styled(VALUE_GAP, base));
                 } else {
-                    lines.push(std::mem::replace(&mut line, Line::raw(" ".repeat(indent))));
+                    lines.push(std::mem::replace(
+                        &mut line,
+                        Line::from(Span::styled(" ".repeat(indent), base)),
+                    ));
                 }
             }
             line.push_span(value);
@@ -664,20 +729,47 @@ struct Popup {
 }
 
 impl View {
-    /// The screen for `app` at `now`, with `logs` in the log pane when it is open.
-    pub fn new(app: &App, logs: Vec<String>, now: Instant) -> Self {
+    /// The screen for `app` at `now`, with `logs` in the log drawer when it is open.
+    pub fn new(app: &App, logs: LogSnapshot, now: Instant) -> Self {
         let theme = Theme::new(app.color_profile);
+        let log_view = app.log_drawer.is_open().then(|| LogView {
+            snapshot: logs,
+            focused: app.log_drawer.is_focused(),
+        });
         Self {
             theme,
             header: header_line(app, theme),
             chrome: card_chrome(app),
             body: body(app, now, theme),
+            modal: modal(app, theme),
             keys: keys(app),
-            history_key: app.history_key() && !app.history_shown(),
             notice: notice_view(app),
-            logs: app.logs.then_some(logs),
+            logs: log_view,
+            clipboard: app.pending_clipboard.clone(),
         }
     }
+
+    /// The latest requested OSC-52 clipboard write, if any.
+    pub fn clipboard(&self) -> Option<&ClipboardWrite> {
+        self.clipboard.as_ref()
+    }
+}
+
+/// The number of visible content rows inside the open log drawer for `app`'s terminal size.
+pub fn log_visible_lines(app: &App) -> usize {
+    if !app.log_drawer.is_open() {
+        return 0;
+    }
+    if app.width == 0 || app.height == 0 {
+        return usize::from(LOG_PANE_LINES);
+    }
+    let theme = Theme::new(app.color_profile);
+    let pane = log_pane(true);
+    let area = inner(Rect::new(0, 0, app.width, app.height), pane);
+    let notice = notice_view(app).map(|notice| notice_paragraph(&notice, area.width, theme));
+    let keys = keys(app);
+    let ([_, _, _, log_area], _) = split(area, &keys, notice.as_ref(), pane, theme);
+    usize::from(log_area.height.saturating_sub(2))
 }
 
 /// The card in `area` with a log pane `pane` rows tall, `None` when `area` is too small for
@@ -719,8 +811,7 @@ pub fn draw(frame: &mut Frame<'_>, view: View) {
         .notice
         .as_ref()
         .map(|notice| notice_paragraph(notice, area.width, theme));
-    let keys = with_history(view.keys, view.history_key);
-    let (mut areas, mut footer) = split(area, &keys, notice.as_ref(), pane, theme);
+    let (areas, footer) = split(area, &view.keys, notice.as_ref(), pane, theme);
     match view.body {
         Body::Scene { cat, lines } => scene(frame, cat, lines, areas[0]),
         Body::Page {
@@ -732,21 +823,20 @@ pub fn draw(frame: &mut Frame<'_>, view: View) {
         Body::Review { title, lines } => review_page(frame, title, lines, areas[0], theme),
         Body::Watch {
             addresses,
-            first,
+            selected,
             after,
             side,
             recent,
         } => {
-            let list = WatchList::new(addresses, first, after, area.width);
-            if list.scrolls(areas[0].height) {
-                let keys = with_history(WATCH_SCROLL_KEYS, view.history_key);
-                (areas, footer) = split(area, &keys, notice.as_ref(), pane, theme);
-            }
+            let list = WatchList::new(addresses, selected, after, area.width);
             let rows = list.rows(areas[0].height, theme);
             page(frame, rows, side, None, recent, areas[0], theme);
         }
         Body::History { head, table } => history_page(frame, head, &table, areas[0], theme),
-        Body::Detail { rows, first } => detail_page(frame, rows, first, areas[0]),
+        Body::Detail { rows, first } => detail_page(frame, rows, first, areas[0], theme),
+    }
+    if let Some(modal) = view.modal {
+        draw_modal(frame, modal, areas[0], theme);
     }
     let [_, notice_area, footer_area, log_area] = areas;
     if let Some(paragraph) = notice {
@@ -754,23 +844,87 @@ pub fn draw(frame: &mut Frame<'_>, view: View) {
     }
     frame.render_widget(footer, footer_area);
     if let Some(logs) = view.logs {
-        let shown = usize::from(log_area.height.saturating_sub(2));
-        let tail = &logs[logs.len().saturating_sub(shown)..];
-        frame.render_widget(
-            Paragraph::new(
-                tail.iter()
-                    .map(|line| Line::raw(line.as_str()))
-                    .collect::<Vec<_>>(),
-            )
-            .block(
-                Block::default()
-                    .borders(Borders::TOP)
-                    .border_style(theme.border())
-                    .title(Span::styled(" log ", theme.muted())),
-            ),
-            log_area,
-        );
+        draw_logs(frame, &logs, log_area, theme);
     }
+}
+
+/// Draws the level-tinted scrollable log drawer in `log_area`.
+fn draw_logs(frame: &mut Frame<'_>, logs: &LogView, log_area: Rect, theme: Theme) {
+    let shown = usize::from(log_area.height.saturating_sub(2));
+    let all = &logs.snapshot.lines;
+    let tail = &all[all.len().saturating_sub(shown)..];
+    let total = logs.snapshot.total;
+    let offset = logs.snapshot.offset_from_bottom;
+    let title = if total == 0 {
+        " log ".to_owned()
+    } else if offset == 0 {
+        if logs.focused {
+            format!(" log · live ({total}) · ↑↓ scroll · Esc unfocus ")
+        } else {
+            format!(" log · live ({total}) · L scroll ")
+        }
+    } else {
+        let end = total.saturating_sub(offset);
+        let start = end.saturating_sub(tail.len()).saturating_add(1).min(end);
+        if logs.focused {
+            format!(" log · {start}–{end}/{total} (↑{offset}) · G live · Esc unfocus ")
+        } else {
+            format!(" log · {start}–{end}/{total} (↑{offset}) · L scroll ")
+        }
+    };
+    let border_style = if logs.focused {
+        theme.border_focus()
+    } else {
+        theme.border()
+    };
+    let title_style = if logs.focused {
+        theme.label_focused()
+    } else {
+        theme.muted()
+    };
+    frame.render_widget(
+        Paragraph::new(
+            tail.iter()
+                .map(|line| log_line(line, theme))
+                .collect::<Vec<_>>(),
+        )
+        .block(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(border_style)
+                .title(Span::styled(title, title_style)),
+        ),
+        log_area,
+    );
+}
+
+/// Styles a tracing log line by its level token (`ERROR`, `WARN`, `INFO`, `DEBUG`, `TRACE`).
+fn log_line(line: &str, theme: Theme) -> Line<'static> {
+    let mut offset = 0;
+    for token in line.split_whitespace().take(3) {
+        let rel = line[offset..].find(token).unwrap_or(0);
+        let start = offset + rel;
+        let end = start + token.len();
+        match token {
+            "ERROR" => return Line::styled(line.to_owned(), theme.danger()),
+            "WARN" => return Line::styled(line.to_owned(), theme.warning()),
+            "DEBUG" | "TRACE" => return Line::styled(line.to_owned(), theme.muted()),
+            "INFO" => {
+                let mut spans = Vec::with_capacity(3);
+                if start > 0 {
+                    spans.push(Span::raw(line[..start].to_owned()));
+                }
+                spans.push(Span::styled("INFO", theme.info()));
+                if end < line.len() {
+                    spans.push(Span::raw(line[end..].to_owned()));
+                }
+                return Line::from(spans);
+            }
+            _ => {}
+        }
+        offset = end;
+    }
+    Line::raw(line.to_owned())
 }
 
 /// The rows the log pane takes, borders included, when `open`.
@@ -1314,12 +1468,21 @@ fn history_page(frame: &mut Frame<'_>, head: Vec<Row>, table: &Table, body: Rect
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
 }
 
-/// Draws a blank row, then the display rows of `rows` from display row `first` on in the
-/// rest of `body`, starting no later than [`detail_last`].
-fn detail_page(frame: &mut Frame<'_>, rows: Vec<Row>, first: usize, body: Rect) {
+/// Draws a blank or scroll-counter row, then the display rows of `rows` from display row
+/// `first` on in the rest of `body`, starting no later than [`detail_last`].
+fn detail_page(frame: &mut Frame<'_>, rows: Vec<Row>, first: usize, body: Rect, theme: Theme) {
     let laid = laid_out(rows, body.width);
-    let first = first.min(detail_last(laid.len(), body));
-    let mut lines = vec![Line::default()];
+    let total = laid.len();
+    let visible = usize::from(body.height).saturating_sub(1);
+    let first = first.min(detail_last(total, body));
+    let top = if total > visible && visible > 0 {
+        let start = first + 1;
+        let end = (first + visible).min(total);
+        Line::styled(format!("  lines {start}–{end}/{total}"), theme.muted())
+    } else {
+        Line::default()
+    };
+    let mut lines = vec![top];
     lines.extend(laid.into_iter().skip(first));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
 }
@@ -1342,19 +1505,295 @@ fn detail_last(lines: usize, body: Rect) -> usize {
 /// [`detail_last`] for the details open in `app` on its `width` x `height` terminal, 0 when
 /// none show.
 pub fn detail_end(app: &App) -> usize {
-    let HistoryMode::Detail { first } = app.history_mode() else {
+    let Some(HistoryView::Detail { first }) = app.history_view() else {
         return 0;
     };
     let theme = Theme::new(app.color_profile);
     let Body::Detail { rows, .. } = detail(app, first, theme) else {
         return 0;
     };
-    let pane = log_pane(app.logs);
+    let pane = log_pane(app.log_drawer.is_open());
     let area = inner(Rect::new(0, 0, app.width, app.height), pane);
     let notice = notice_view(app).map(|notice| notice_paragraph(&notice, area.width, theme));
-    let keys = with_history(keys(app), app.history_key() && !app.history_shown());
+    let keys = keys(app);
     let ([body, ..], _) = split(area, &keys, notice.as_ref(), pane, theme);
     detail_last(laid_out(rows, body.width).len(), body)
+}
+
+/// The last display row the open Help modal can start from on `app`'s terminal, 0 when closed.
+pub fn help_end(app: &App) -> usize {
+    let Overlay::Help { .. } = app.overlay else {
+        return 0;
+    };
+    let theme = Theme::new(app.color_profile);
+    let pane = log_pane(app.log_drawer.is_open());
+    let area = inner(Rect::new(0, 0, app.width, app.height), pane);
+    let notice = notice_view(app).map(|notice| notice_paragraph(&notice, area.width, theme));
+    let keys = keys(app);
+    let ([body, ..], _) = split(area, &keys, notice.as_ref(), pane, theme);
+    let rows = help_rows(app, theme);
+    let rect = help_modal_rect(body);
+    let inner_w = rect.width.saturating_sub(4).max(1);
+    let inner_h = usize::from(rect.height.saturating_sub(2));
+    laid_out(rows, inner_w).len().saturating_sub(inner_h)
+}
+
+/// Formats `address` in checksummed hex grouped into 4-character blocks after `0x` for visual
+/// verification (`0x3499 ddf9 E66b ...`).
+fn grouped_checksum(address: Address) -> String {
+    let full = address.to_checksum(None);
+    let mut out = String::with_capacity(full.len() + 9);
+    out.push_str(&full[..6]);
+    for chunk in full.as_bytes()[6..].chunks(4) {
+        out.push(' ');
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+    }
+    out
+}
+
+/// Builds the active centered modal (`Receive` or `Help`), if any.
+fn modal(app: &App, theme: Theme) -> Option<Modal> {
+    match &app.overlay {
+        Overlay::Receive(receive) => Some(receive_modal(app, receive, theme)),
+        Overlay::Help { scroll } => Some(Modal::Help {
+            rows: help_rows(app, theme),
+            scroll: *scroll,
+        }),
+        Overlay::None | Overlay::TokenPicker(_) | Overlay::History(_) => None,
+    }
+}
+
+fn receive_modal(app: &App, receive: &ReceiveModal, theme: Theme) -> Modal {
+    let rpc_url = app.telemetry.rpc_url.as_deref();
+    let items = receive.items(rpc_url);
+    let selected_item = items
+        .get(receive.selected.min(items.len().saturating_sub(1)))
+        .copied();
+    let mut lines = Vec::with_capacity(6);
+    lines.push(Line::from(vec![
+        Span::styled("  network      ", theme.label()),
+        Span::raw(format!("{} (chain id {})", app.network, app.chain_id)),
+    ]));
+    lines.push(Line::default());
+
+    let addr_selected = selected_item == Some(ReceiveItem::Address);
+    let addr_full = receive.account.to_checksum(None);
+    if addr_selected {
+        lines.push(Line::styled(
+            format!("▸ [1] address  {addr_full}"),
+            theme.selected_row(),
+        ));
+    } else {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled("[1]", theme.keycap()),
+            Span::styled(" address  ", theme.label()),
+            Span::raw(addr_full),
+        ]));
+    }
+    lines.push(Line::styled(
+        format!("               {}", grouped_checksum(receive.account)),
+        theme.muted(),
+    ));
+
+    if let Some(url) = rpc_url {
+        let rpc_selected = selected_item == Some(ReceiveItem::Rpc);
+        if rpc_selected {
+            lines.push(Line::styled(
+                format!("▸ [2] rpc      {url}"),
+                theme.selected_row(),
+            ));
+        } else {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled("[2]", theme.keycap()),
+                Span::styled(" rpc      ", theme.label()),
+                Span::styled(url.to_owned(), theme.info()),
+            ]));
+        }
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled("      rpc      ", theme.label()),
+            Span::styled("not serving", theme.muted()),
+        ]));
+    }
+
+    if let Some(ens) = &receive.ens_name {
+        let ens_selected = selected_item == Some(ReceiveItem::Ens);
+        if ens_selected {
+            lines.push(Line::styled(
+                format!("▸ [3] ens      {ens}"),
+                theme.selected_row(),
+            ));
+        } else {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled("[3]", theme.keycap()),
+                Span::styled(" ens      ", theme.label()),
+                Span::raw(ens.clone()),
+            ]));
+        }
+    }
+
+    let bottom = match (rpc_url.is_some(), receive.ens_name.is_some()) {
+        (true, true) => " 1/c addr · 2/u rpc · 3 ens · Enter copy · Esc close ",
+        (true, false) => " 1/c addr · 2/u rpc · Enter copy · Esc close ",
+        (false, true) => " 1/c addr · 3 ens · Enter copy · Esc close ",
+        (false, false) => " 1/c addr · Enter copy · Esc close ",
+    };
+    Modal::Receive { lines, bottom }
+}
+
+/// Structured rows for the scrollable Help modal.
+fn help_rows(app: &App, theme: Theme) -> Vec<Row> {
+    let section = |title: &'static str| Row::Text(Line::styled(title, theme.label_focused()));
+    let entry = |key: &'static str, desc: &'static str| {
+        Row::Text(Line::from(vec![
+            Span::styled(format!("  {key:<18}"), theme.keycap()),
+            Span::raw(desc),
+        ]))
+    };
+    let telemetry = &app.telemetry;
+    let rpc = telemetry.rpc_url.as_deref().unwrap_or("starting");
+    let head = if telemetry.head > 0 {
+        format!("#{}", activity::grouped(telemetry.head))
+    } else {
+        "anchoring".to_owned()
+    };
+    let peers = format!(
+        "{}/{} snap",
+        telemetry.state_peers,
+        telemetry.peers.max(telemetry.state_peers)
+    );
+    vec![
+        section("Navigation"),
+        entry("↑↓ / Tab", "move field or list selection"),
+        entry("j / k", "move down / up in lists, details, logs, help"),
+        entry("PgUp / PgDn", "scroll 10 rows"),
+        entry(
+            "Home / g, End / G",
+            "jump to top / bottom (oldest / live in logs)",
+        ),
+        entry("Enter", "open picker, review transfer, or entry details"),
+        entry(
+            "Esc",
+            "close overlay, unfocus logs, go back, dismiss notice",
+        ),
+        Row::Text(Line::default()),
+        section("Editing"),
+        entry("← → / Home / End", "move cursor inside input fields"),
+        entry("Ctrl+←→ / Alt+B,F", "jump by word (non-secret fields)"),
+        entry("BS / Del / Ctrl+D", "erase character before / under cursor"),
+        entry("Ctrl+W / Ctrl+K", "erase word / erase to end of line"),
+        entry("Ctrl+U", "clear current field"),
+        Row::Text(Line::default()),
+        section("Actions"),
+        entry("r", "open receive / account modal (address, checksum, RPC)"),
+        entry("c", "copy address, selected tx hash, or active send hash"),
+        entry("e", "copy explorer URL (detail or verified transfer)"),
+        entry("s", "send to counterparty (detail, wallet mode, safe rows)"),
+        entry("h", "open account history (works even while paused)"),
+        entry("t", "view pending or recent transfer"),
+        Row::Text(Line::default()),
+        section("Panes & Node"),
+        entry("l / Ctrl+L", "toggle bottom log drawer"),
+        entry("L", "focus / unfocus log drawer scrolling"),
+        entry(
+            "? / F1",
+            "toggle this help (F1 works inside recipient field)",
+        ),
+        entry("q / Ctrl+C", "quit and stop the node"),
+        Row::Text(Line::default()),
+        Row::Hanging(
+            format!(
+                "  network: {} (chain id {}) · head: {head} · peers: {peers}",
+                app.network, app.chain_id
+            ),
+            theme.muted(),
+        ),
+        Row::Hanging(format!("  rpc: {rpc}"), theme.muted()),
+    ]
+}
+
+/// Centered modal area for [`Modal::Help`] inside `body`.
+fn help_modal_rect(body: Rect) -> Rect {
+    let width = body.width.min(76);
+    let height = body.height.min(26);
+    Rect::new(
+        body.x + body.width.saturating_sub(width) / 2,
+        body.y + body.height.saturating_sub(height) / 2,
+        width,
+        height,
+    )
+    .intersection(body)
+}
+
+/// Draws a centered rounded modal (`Receive` or `Help`) over `body`.
+fn draw_modal(frame: &mut Frame<'_>, modal: Modal, body: Rect, theme: Theme) {
+    if body.width < 12 || body.height < 5 {
+        return;
+    }
+    match modal {
+        Modal::Receive { lines, bottom } => {
+            let widest = lines
+                .iter()
+                .map(Line::width)
+                .max()
+                .unwrap_or(0)
+                .max(bottom.chars().count());
+            let width = u16::try_from(widest + 4)
+                .unwrap_or(u16::MAX)
+                .min(body.width);
+            let inner_w = width.saturating_sub(4).max(1);
+            let content = Paragraph::new(lines).wrap(Wrap { trim: false });
+            let content_rows = u16::try_from(content.line_count(inner_w)).unwrap_or(u16::MAX);
+            let height = content_rows.saturating_add(2).min(body.height);
+            let rect = Rect::new(
+                body.x + body.width.saturating_sub(width) / 2,
+                body.y + body.height.saturating_sub(height) / 2,
+                width,
+                height,
+            )
+            .intersection(body);
+            frame.render_widget(Clear, rect);
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(theme.border_focus())
+                .title(Span::styled(" receive ", theme.label_focused()))
+                .title_bottom(Span::styled(bottom, theme.muted()))
+                .padding(Padding::horizontal(1));
+            frame.render_widget(content.block(block), rect);
+        }
+        Modal::Help { rows, scroll } => {
+            let rect = help_modal_rect(body);
+            let inner_w = rect.width.saturating_sub(4).max(1);
+            let inner_h = usize::from(rect.height.saturating_sub(2));
+            let laid = laid_out(rows, inner_w);
+            let total = laid.len();
+            let max_scroll = total.saturating_sub(inner_h);
+            let first = scroll.min(max_scroll);
+            let shown: Vec<Line<'static>> = laid.into_iter().skip(first).take(inner_h).collect();
+            let mut block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(theme.border_focus())
+                .title(Span::styled(" help ", theme.label_focused()))
+                .title_bottom(Span::styled(
+                    " ↑↓/jk scroll · PgUp/PgDn page · ?/F1/Esc close ",
+                    theme.muted(),
+                ))
+                .padding(Padding::horizontal(1));
+            if total > inner_h && inner_h > 0 {
+                let start = first + 1;
+                let end = (first + inner_h).min(total);
+                block = block.title_top(
+                    Line::styled(format!(" lines {start}–{end}/{total} "), theme.muted())
+                        .right_aligned(),
+                );
+            }
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(shown).block(block), rect);
+        }
+    }
 }
 
 /// The side cat cropped to its pixels and anchored to the right edge of `body` whenever
@@ -1473,10 +1912,10 @@ fn recent(app: &App, theme: Theme) -> Option<Recent> {
 }
 
 fn body(app: &App, now: Instant, theme: Theme) -> Body {
-    match app.history_mode() {
-        HistoryMode::Closed => {}
-        HistoryMode::List => return history(app, theme),
-        HistoryMode::Detail { first } => return detail(app, first, theme),
+    match app.history_view() {
+        None => {}
+        Some(HistoryView::List) => return history(app, theme),
+        Some(HistoryView::Detail { first }) => return detail(app, first, theme),
     }
     match app.screen {
         Screen::Menu => plain(|lines| menu(app, lines, theme)),
@@ -1521,8 +1960,8 @@ fn body(app: &App, now: Instant, theme: Theme) -> Body {
             let mut rows = vec![Row::Text(Line::default())];
             let token_row = form(app, &mut rows, theme);
             let picker = picker_popup(app, token_row, theme);
-            let side =
-                (app.cat() == Some(Pose::Idle) && picker.is_none()).then(|| app.cat_frame(now));
+            let side = (app.cat() == Some(Pose::Idle) && matches!(app.overlay, Overlay::None))
+                .then(|| app.cat_frame(now));
             Body::Page {
                 rows,
                 side,
@@ -1540,10 +1979,11 @@ fn body(app: &App, now: Instant, theme: Theme) -> Body {
                 )));
             }
             Body::Watch {
-                addresses: watched(app),
-                first: app.watch_first,
+                addresses: watched(app, theme),
+                selected: app.watch_selected,
                 after,
-                side: (app.cat() == Some(Pose::Idle)).then(|| app.cat_frame(now)),
+                side: (app.cat() == Some(Pose::Idle) && matches!(app.overlay, Overlay::None))
+                    .then(|| app.cat_frame(now)),
                 recent: recent(app, theme),
             }
         }
@@ -1803,6 +2243,7 @@ fn form(app: &App, rows: &mut Vec<Row>, theme: Theme) -> usize {
             Span::raw(from),
             Span::raw(balance(app.balance(Asset::Eth), Asset::Eth)),
         ],
+        base: Style::new(),
     });
     let asset = app.form.asset;
     let field_label = |name: Field, label: &str| {
@@ -1817,7 +2258,9 @@ fn form(app: &App, rows: &mut Vec<Row>, theme: Theme) -> usize {
     };
     let input_row =
         |name: Field, label: &str, input: &TextInput, placeholder: Option<&'static str>| {
-            let focused = app.form.field == name && app.form.picker.is_none();
+            let focused = app.form.field == name
+                && matches!(app.overlay, Overlay::None)
+                && !app.log_drawer.is_focused();
             let mut spans = vec![field_label(name, label)];
             spans.extend(text_spans(input, focused, placeholder, theme));
             Row::Text(Line::from(spans))
@@ -1837,6 +2280,7 @@ fn form(app: &App, rows: &mut Vec<Row>, theme: Theme) -> usize {
     rows.push(Row::Form {
         label: field_label(Field::Token, "token"),
         values: token,
+        base: Style::new(),
     });
     rows.push(input_row(
         Field::Amount,
@@ -1883,6 +2327,7 @@ fn form(app: &App, rows: &mut Vec<Row>, theme: Theme) -> usize {
     rows.push(Row::Form {
         label: Span::styled("  fee     ", theme.label()),
         values: vec![fee_span],
+        base: Style::new(),
     });
     if let Some(error) = &app.form.fee_error {
         rows.push(Row::Text(error_line(error, theme)));
@@ -1890,24 +2335,33 @@ fn form(app: &App, rows: &mut Vec<Row>, theme: Theme) -> usize {
     token_row
 }
 
-/// One row per watched address: the address, its name, ETH and each held token.
-fn watched(app: &App) -> Vec<Row> {
+/// One row per watched address: the address, its name, ETH and each held token, with `▸` and
+/// [`Theme::selected_row`] on [`App::watch_selected`].
+fn watched(app: &App, theme: Theme) -> Vec<Row> {
     let mut rows = Vec::with_capacity(app.watched.len());
-    for (address, balances) in &app.watched {
-        let mut values = vec![Span::raw(address.to_checksum(None))];
+    for (at, (address, balances)) in app.watched.iter().enumerate() {
+        let chosen = at == app.watch_selected;
+        let base = if chosen {
+            theme.selected_row()
+        } else {
+            Style::new()
+        };
+        let label = Span::styled(if chosen { "▸ " } else { "  " }, base);
+        let mut values = vec![Span::styled(address.to_checksum(None), base)];
         if let Some(name) = &balances.name {
-            values.push(Span::raw(name.clone()));
+            values.push(Span::styled(name.clone(), base));
         }
-        values.push(Span::raw(balance(balances.eth, Asset::Eth)));
+        values.push(Span::styled(balance(balances.eth, Asset::Eth), base));
         values.extend(
             balances
                 .tokens
                 .iter()
-                .map(|(token, amount)| Span::raw(show(*amount, Asset::Token(*token)))),
+                .map(|(token, amount)| Span::styled(show(*amount, Asset::Token(*token)), base)),
         );
         rows.push(Row::Form {
-            label: Span::raw("  "),
+            label,
             values,
+            base,
         });
     }
     rows
@@ -1916,7 +2370,9 @@ fn watched(app: &App) -> Vec<Row> {
 /// The open token list below body line `below`: the filter, then each matching asset with
 /// its balance, the highlighted one marked.
 fn picker_popup(app: &App, below: usize, theme: Theme) -> Option<Popup> {
-    let picker = app.form.picker.as_ref()?;
+    let Overlay::TokenPicker(picker) = &app.overlay else {
+        return None;
+    };
     let assets = app.assets();
     let width = |text: fn(Asset) -> &'static str| {
         assets
@@ -2414,29 +2870,37 @@ fn finish_field_line(
     }
 }
 
-/// The history pane: the account, its dim coverage line, then a table of its entries with
-/// the selected one marked.
+/// The history pane: the account (with position counter when populated), its dim coverage
+/// line, then a table of its entries with the selected one marked.
 fn history(app: &App, theme: Theme) -> Body {
     let Some(account) = app.history_account() else {
         return rows(Vec::new());
     };
-    let text = |text: String| Row::Text(Line::raw(text));
-    let mut head = vec![text(format!("  {}", account.to_checksum(None)))];
     let read = app
         .history
         .as_ref()
-        .and_then(|pane| Some((pane.read.as_ref()?, pane.selected)));
+        .and_then(|cache| Some((cache.read.as_ref()?, cache.selected)));
     let Some(((_, history), selected)) = read.filter(|((read, _), _)| *read == account) else {
-        head.push(Row::Text(Line::styled(
-            "  reading history...",
-            theme.muted(),
-        )));
-        return rows(head);
+        return rows(vec![
+            Row::Text(Line::raw(format!("  {}", account.to_checksum(None)))),
+            Row::Text(Line::styled("  reading history...", theme.muted())),
+        ]);
     };
-    head.push(Row::Hanging(
-        format!("  {}", history.coverage),
-        theme.muted(),
-    ));
+    let account_line = if history.entries.is_empty() {
+        Line::raw(format!("  {}", account.to_checksum(None)))
+    } else {
+        Line::from(vec![
+            Span::raw(format!("  {}   ", account.to_checksum(None))),
+            Span::styled(
+                format!("{} / {}", selected + 1, history.entries.len()),
+                theme.muted(),
+            ),
+        ])
+    };
+    let mut head = vec![
+        Row::Text(account_line),
+        Row::Hanging(format!("  {}", history.coverage), theme.muted()),
+    ];
     if history.entries.is_empty() {
         return rows(head);
     }
@@ -2501,176 +2965,178 @@ fn detail(app: &App, first: usize, theme: Theme) -> Body {
     Body::Detail { rows, first }
 }
 
-/// The keys the footer names on Watching when some address is hidden.
-const WATCH_SCROLL_KEYS: &[KeyHint] = &[
-    KeyHint::new("up/down", "scroll"),
-    KeyHint::new("l", "logs"),
-    KeyHint::new("q", "quit"),
-];
-
-/// The keys the footer names over the history table.
-const HISTORY_LIST_KEYS: &[KeyHint] = &[
-    KeyHint::new("up/down", "choose"),
-    KeyHint::new("Enter", "details"),
-    KeyHint::new("h/Esc", "close"),
-    KeyHint::new("l", "logs"),
-    KeyHint::new("q", "quit"),
-];
-
-/// The keys the footer names over an entry's details.
-const HISTORY_DETAIL_KEYS: &[KeyHint] = &[
-    KeyHint::new("Esc", "back"),
-    KeyHint::new("h", "close"),
-    KeyHint::new("l", "logs"),
-    KeyHint::new("q", "quit"),
-];
-
-/// `keys` with `h history` before `l logs` when `history`.
-fn with_history(keys: &[KeyHint], history: bool) -> Vec<KeyHint> {
-    let mut all = Vec::with_capacity(keys.len() + 1);
-    for &hint in keys {
-        if history && hint.key == "l" && hint.label == "logs" {
-            all.push(KeyHint::new("h", "history"));
+/// The keys the footer names for `app`'s current overlay, log focus, or screen.
+fn keys(app: &App) -> Vec<KeyHint> {
+    match &app.overlay {
+        Overlay::Help { .. } => {
+            return vec![
+                KeyHint::new("↑↓/jk", "scroll"),
+                KeyHint::new("PgUp/PgDn", "page"),
+                KeyHint::new("g/G", "ends"),
+                KeyHint::new("?/F1/Esc", "close"),
+            ];
         }
-        all.push(hint);
+        Overlay::Receive(receive) => {
+            let mut out = vec![KeyHint::new("1/c", "addr")];
+            if app.telemetry.rpc_url.is_some() {
+                out.push(KeyHint::new("2/u", "rpc"));
+            }
+            if receive.ens_name.is_some() {
+                out.push(KeyHint::new("3", "ens"));
+            }
+            out.push(KeyHint::new("↑↓/Enter", "copy"));
+            out.push(KeyHint::new("r/Esc", "close"));
+            return out;
+        }
+        Overlay::History(HistoryView::List) if app.history.is_some() => {
+            let mut out = vec![
+                KeyHint::new("↑↓", "choose"),
+                KeyHint::new("Enter", "detail"),
+            ];
+            if app
+                .selected_history_entry()
+                .is_some_and(|entry| entry.hash.is_some())
+            {
+                out.push(KeyHint::new("c", "hash"));
+            }
+            out.push(KeyHint::new("h/Esc", "close"));
+            out.push(KeyHint::new("l", "logs"));
+            out.push(KeyHint::new("q", "quit"));
+            return out;
+        }
+        Overlay::History(HistoryView::Detail { .. }) if app.history.is_some() => {
+            let mut out = vec![KeyHint::new("Esc", "back")];
+            if app
+                .selected_history_entry()
+                .is_some_and(|entry| entry.hash.is_some())
+            {
+                out.push(KeyHint::new("c", "hash"));
+                out.push(KeyHint::new("e", "link"));
+            }
+            if app.can_send_to_counterparty() {
+                out.push(KeyHint::new("s", "send"));
+            }
+            out.push(KeyHint::new("h", "close"));
+            out.push(KeyHint::new("l", "logs"));
+            out.push(KeyHint::new("q", "quit"));
+            return out;
+        }
+        Overlay::History(_) | Overlay::TokenPicker(_) | Overlay::None => {}
     }
-    all
-}
-
-/// The keys the footer names on `app`'s screen.
-fn keys(app: &App) -> &'static [KeyHint] {
-    match app.history_mode() {
-        HistoryMode::Closed => {}
-        HistoryMode::List => return HISTORY_LIST_KEYS,
-        HistoryMode::Detail { .. } => return HISTORY_DETAIL_KEYS,
+    if app.log_drawer.is_focused() {
+        return vec![
+            KeyHint::new("↑↓/jk", "scroll"),
+            KeyHint::new("PgUp/Dn", "page"),
+            KeyHint::new("g/G", "ends"),
+            KeyHint::new("Esc/L", "unfocus"),
+            KeyHint::new("l", "close"),
+        ];
     }
+    let with_tail = |mut out: Vec<KeyHint>, history: bool| {
+        if history {
+            out.push(KeyHint::new("h", "history"));
+        }
+        out.push(KeyHint::new("l", "logs"));
+        out.push(KeyHint::new("?", "help"));
+        out.push(KeyHint::new("q", "quit"));
+        out
+    };
+    let show_history = app.history_key() && !app.history_shown();
     match app.screen {
-        Screen::Menu => {
-            const {
-                &[
-                    KeyHint::new("up/down", "choose"),
-                    KeyHint::new("Enter", "select"),
-                    KeyHint::new("Esc", "quit"),
-                ]
+        Screen::Menu => vec![
+            KeyHint::new("up/down", "choose"),
+            KeyHint::new("Enter", "select"),
+            KeyHint::new("Esc", "quit"),
+        ],
+        Screen::Backup => vec![
+            KeyHint::new("Enter", "I wrote them down"),
+            KeyHint::new("Esc", "back to the menu, discarding them"),
+        ],
+        Screen::Confirm => vec![
+            KeyHint::new("Enter", "check"),
+            KeyHint::new("ctrl+u", "clear"),
+            KeyHint::new("Esc", "discard & back"),
+        ],
+        Screen::Import | Screen::Existing => vec![
+            KeyHint::new("Enter", "continue"),
+            KeyHint::new("ctrl+u", "clear"),
+            KeyHint::new("Esc", "back to the menu"),
+        ],
+        Screen::Password => vec![
+            KeyHint::new("up/down", "field"),
+            KeyHint::new("Enter", "continue"),
+            KeyHint::new("ctrl+u", "clear"),
+            KeyHint::new("Esc", "back to the menu"),
+        ],
+        Screen::WatchAddress => vec![
+            KeyHint::new("Enter", "watch"),
+            KeyHint::new("ctrl+u", "clear"),
+            KeyHint::new("Esc", "back"),
+        ],
+        Screen::Unlock if app.unlock_origin == UnlockOrigin::Direct => vec![
+            KeyHint::new("Enter", "unlock"),
+            KeyHint::new("ctrl+u", "clear"),
+            KeyHint::new("Tab", "watch only"),
+            KeyHint::new("Esc", "quit"),
+        ],
+        Screen::Unlock => vec![
+            KeyHint::new("Enter", "unlock"),
+            KeyHint::new("ctrl+u", "clear"),
+            KeyHint::new("Tab", "watch only"),
+            KeyHint::new("Esc", "back"),
+        ],
+        Screen::Waiting | Screen::Excited => with_tail(Vec::new(), false),
+        Screen::Paused => with_tail(
+            vec![KeyHint::new("c", "copy"), KeyHint::new("r", "recv")],
+            show_history,
+        ),
+        Screen::Watching => {
+            let mut out = Vec::with_capacity(7);
+            if app.watched.len() > 1 {
+                out.push(KeyHint::new("↑↓", "select"));
             }
+            out.push(KeyHint::new("c", "copy"));
+            out.push(KeyHint::new("r", "recv"));
+            with_tail(out, show_history)
         }
-        Screen::Backup => {
-            const {
-                &[
-                    KeyHint::new("Enter", "I wrote them down"),
-                    KeyHint::new("Esc", "back to the menu, discarding them"),
-                ]
-            }
-        }
-        Screen::Confirm => {
-            const {
-                &[
-                    KeyHint::new("Enter", "check"),
-                    KeyHint::new("ctrl+u", "clear"),
-                    KeyHint::new("Esc", "discard & back"),
-                ]
-            }
-        }
-        Screen::Import | Screen::Existing => {
-            const {
-                &[
-                    KeyHint::new("Enter", "continue"),
-                    KeyHint::new("ctrl+u", "clear"),
-                    KeyHint::new("Esc", "back to the menu"),
-                ]
-            }
-        }
-        Screen::Password => {
-            const {
-                &[
-                    KeyHint::new("up/down", "field"),
-                    KeyHint::new("Enter", "continue"),
-                    KeyHint::new("ctrl+u", "clear"),
-                    KeyHint::new("Esc", "back to the menu"),
-                ]
-            }
-        }
-        Screen::WatchAddress => {
-            const {
-                &[
-                    KeyHint::new("Enter", "watch"),
-                    KeyHint::new("ctrl+u", "clear"),
-                    KeyHint::new("Esc", "back"),
-                ]
-            }
-        }
-        Screen::Unlock if app.unlock_origin == UnlockOrigin::Direct => {
-            const {
-                &[
-                    KeyHint::new("Enter", "unlock"),
-                    KeyHint::new("ctrl+u", "clear"),
-                    KeyHint::new("Tab", "watch only"),
-                    KeyHint::new("Esc", "quit"),
-                ]
-            }
-        }
-        Screen::Unlock => {
-            const {
-                &[
-                    KeyHint::new("Enter", "unlock"),
-                    KeyHint::new("ctrl+u", "clear"),
-                    KeyHint::new("Tab", "watch only"),
-                    KeyHint::new("Esc", "back"),
-                ]
-            }
-        }
-        Screen::Waiting | Screen::Excited | Screen::Paused | Screen::Watching => {
-            const { &[KeyHint::new("l", "logs"), KeyHint::new("q", "quit")] }
-        }
-        Screen::Ready if app.typing_recipient() => {
-            const {
-                &[
-                    KeyHint::new("↑↓", "field"),
-                    KeyHint::new("ctrl+u", "clear"),
-                    KeyHint::new("Enter", "review"),
-                    KeyHint::new("Ctrl-C", "quit"),
-                ]
-            }
-        }
-        Screen::Ready if app.form.field == Field::Amount => {
-            const {
-                &[
-                    KeyHint::new("↑↓", "field"),
-                    KeyHint::new("ctrl+u", "clear"),
-                    KeyHint::new("Enter", "review"),
-                    KeyHint::new("l", "logs"),
-                    KeyHint::new("q", "quit"),
-                ]
-            }
-        }
-        Screen::Ready => {
-            const {
-                &[
-                    KeyHint::new("↑↓", "field"),
-                    KeyHint::new("←→/Enter", "token"),
-                    KeyHint::new("l", "logs"),
-                    KeyHint::new("q", "quit"),
-                ]
-            }
-        }
-        Screen::Review => {
-            const {
-                &[
-                    KeyHint::new("y", "send"),
-                    KeyHint::new("n", "back"),
-                    KeyHint::new("l", "logs"),
-                    KeyHint::new("q", "quit"),
-                ]
-            }
-        }
+        Screen::Ready if app.typing_recipient() => vec![
+            KeyHint::new("↑↓", "field"),
+            KeyHint::new("ctrl+u", "clear"),
+            KeyHint::new("Enter", "review"),
+            KeyHint::new("F1", "help"),
+            KeyHint::new("Ctrl-C", "quit"),
+        ],
+        Screen::Ready if app.form.field == Field::Amount => with_tail(
+            vec![
+                KeyHint::new("↑↓", "field"),
+                KeyHint::new("Enter", "review"),
+                KeyHint::new("r", "recv"),
+            ],
+            show_history,
+        ),
+        Screen::Ready => with_tail(
+            vec![
+                KeyHint::new("↑↓", "field"),
+                KeyHint::new("←→/↵", "token"),
+                KeyHint::new("r", "recv"),
+            ],
+            show_history,
+        ),
+        Screen::Review => with_tail(
+            vec![KeyHint::new("y", "send"), KeyHint::new("n", "back")],
+            false,
+        ),
         Screen::Sending => {
-            const {
-                &[
-                    KeyHint::new("Enter", "back"),
-                    KeyHint::new("l", "logs"),
-                    KeyHint::new("q", "quit"),
-                ]
+            let mut out = vec![KeyHint::new("Enter", "back")];
+            if let Some(sending) = &app.sending
+                && sending.hash.is_some()
+            {
+                out.push(KeyHint::new("c", "hash"));
+                if matches!(sending.state, SendState::Succeeded | SendState::Failed) {
+                    out.push(KeyHint::new("e", "link"));
+                }
             }
+            with_tail(out, show_history)
         }
     }
 }
@@ -2752,7 +3218,8 @@ mod tests {
     use super::*;
     use crate::style::ColorProfile;
     use crate::tui::app::{
-        Balances, EXCITED_FOR, EnsName, HistoryLines, HistoryPane, Notice, Picker, Review, Sending,
+        Balances, EXCITED_FOR, EnsName, HistoryCache, HistoryLines, LogDrawer, Notice, Overlay,
+        Picker, ReceiveModal, Review, Sending,
     };
     use crate::tui::theme;
     use crate::tui::transfer::Draft;
@@ -2784,15 +3251,32 @@ mod tests {
 
     fn drawn(app: &App, logs: &[String], width: u16, height: u16) -> Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let snapshot = if app.log_drawer.is_open() {
+            let pane = log_pane(true);
+            let theme = Theme::new(app.color_profile);
+            let area = inner(Rect::new(0, 0, width, height), pane);
+            let notice =
+                notice_view(app).map(|notice| notice_paragraph(&notice, area.width, theme));
+            let keys = keys(app);
+            let ([_, _, _, log_area], _) = split(area, &keys, notice.as_ref(), pane, theme);
+            let visible = usize::from(log_area.height.saturating_sub(2));
+            LogSnapshot::from_slice(logs, visible, app.log_drawer.offset_from_bottom())
+        } else {
+            LogSnapshot::default()
+        };
         terminal
-            .draw(|frame| draw(frame, View::new(app, logs.to_vec(), Instant::now())))
+            .draw(|frame| draw(frame, View::new(app, snapshot, Instant::now())))
             .unwrap();
         terminal.backend().buffer().clone()
     }
 
     /// The text inside the card on a `width` x `height` terminal, one row per line.
     fn inside(app: &App, logs: &[String], width: u16, height: u16) -> String {
-        let pane = if app.logs { LOG_PANE_LINES + 2 } else { 0 };
+        let pane = if app.log_drawer.is_open() {
+            LOG_PANE_LINES + 2
+        } else {
+            0
+        };
         let card = card(Rect::new(0, 0, width, height), pane).unwrap();
         let buffer = drawn(app, logs, width, height);
         (card.y + 1..card.bottom() - 1)
@@ -2988,7 +3472,11 @@ mod tests {
         assert!(shown.starts_with("chibi · "), "{shown}");
         assert!(!shown.contains('╭') && !shown.contains('│'), "{shown}");
         assert!(
-            shown.lines().last().unwrap().starts_with("l logs · q quit"),
+            shown
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("l logs · ? help · q quit"),
             "{shown}"
         );
     }
@@ -3090,7 +3578,10 @@ mod tests {
         let rows = inside_rows(&app, 120, 40);
         assert_eq!(
             rows[rows.len() - 2..],
-            ["", "↑↓ field · ctrl+u clear · Enter review · Ctrl-C quit"]
+            [
+                "",
+                "↑↓ field · ctrl+u clear · Enter review · F1 help · Ctrl-C quit"
+            ]
         );
     }
 
@@ -3104,7 +3595,7 @@ mod tests {
         let mut app = ready();
         for (field, expected) in [
             (Field::Token, false),
-            (Field::Amount, true),
+            (Field::Amount, false),
             (Field::To, true),
         ] {
             app.form.field = field;
@@ -3222,7 +3713,12 @@ mod tests {
         assert!(screen(&app, &[]).contains(HINT));
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal
-            .draw(|frame| draw(frame, View::new(&app, Vec::new(), Instant::now())))
+            .draw(|frame| {
+                draw(
+                    frame,
+                    View::new(&app, LogSnapshot::default(), Instant::now()),
+                )
+            })
             .unwrap();
         let buffer = terminal.backend().buffer();
         let row = (0..30)
@@ -3293,7 +3789,7 @@ mod tests {
         assert!(!closed[(hint_x - 4, 5)].modifier.contains(Modifier::DIM));
         assert!(!shown.contains("choose a token"), "{shown}");
 
-        app.form.picker = Some(Picker {
+        app.overlay = Overlay::TokenPicker(Picker {
             filter: TextInput::new(),
             highlighted: app.assets()[2],
         });
@@ -3328,7 +3824,7 @@ mod tests {
 
         let mut filter = TextInput::new();
         filter.set("dai");
-        app.form.picker = Some(Picker {
+        app.overlay = Overlay::TokenPicker(Picker {
             filter,
             highlighted: Asset::Eth,
         });
@@ -3340,7 +3836,7 @@ mod tests {
     #[test]
     fn the_token_list_fits_a_tiny_terminal() {
         let mut app = on_the_token_row();
-        app.form.picker = Some(Picker {
+        app.overlay = Overlay::TokenPicker(Picker {
             filter: TextInput::new(),
             highlighted: Asset::Eth,
         });
@@ -3424,14 +3920,14 @@ mod tests {
             last(inside_rows(&app, 80, 24), 2),
             [
                 "",
-                "↑↓ field · ctrl+u clear · Enter review · l logs · q quit",
+                "↑↓ field · Enter review · r recv · l logs · ? help · q quit",
             ]
         );
         assert_eq!(
             last(inside_rows(&app, 120, 40), 2),
             [
                 "",
-                "↑↓ field · ctrl+u clear · Enter review · l logs · q quit",
+                "↑↓ field · Enter review · r recv · l logs · ? help · q quit",
             ]
         );
         let borderless = sized(&app, &[], 43, 30)
@@ -3442,8 +3938,8 @@ mod tests {
             last(borderless, 3),
             [
                 "",
-                "↑↓ field · ctrl+u clear · Enter review",
-                "l logs · q quit",
+                "↑↓ field · Enter review · r recv · l logs",
+                "? help · q quit",
             ]
         );
     }
@@ -3462,7 +3958,7 @@ mod tests {
             ],
             "{rows:#?}"
         );
-        app.form.picker = Some(Picker {
+        app.overlay = Overlay::TokenPicker(Picker {
             filter: TextInput::new(),
             highlighted: app.assets()[2],
         });
@@ -3505,7 +4001,7 @@ mod tests {
         let mut app = on_the_token_row();
         app.notice = Some(Notice::persistent(NoticeKind::Warn, "a notice"));
         let closed = drawn(&app, &[], 120, 10);
-        app.form.picker = Some(Picker {
+        app.overlay = Overlay::TokenPicker(Picker {
             filter: TextInput::new(),
             highlighted: app.assets()[2],
         });
@@ -3566,7 +4062,7 @@ mod tests {
         });
         app.form.field = Field::Token;
         let closed = drawn(&app, &[], 120, 13);
-        app.form.picker = Some(Picker {
+        app.overlay = Overlay::TokenPicker(Picker {
             filter: TextInput::new(),
             highlighted: app.assets()[7],
         });
@@ -3595,7 +4091,10 @@ mod tests {
         let mut app = ready();
         let logs: Vec<String> = (0..30).map(|n| format!("log line {n}")).collect();
         assert!(!screen(&app, &logs).contains("log line 29"));
-        app.logs = true;
+        app.log_drawer = LogDrawer::Open {
+            offset_from_bottom: 0,
+            focused: false,
+        };
         let shown = screen(&app, &logs);
         assert!(shown.contains("log line 29"), "{shown}");
         assert!(shown.contains("log line 20"), "{shown}");
@@ -3804,7 +4303,10 @@ mod tests {
         });
         let warning = "a transfer is still pending; chibi's outbox rebroadcasts it on the next run. press q again to quit";
         app.notice = Some(Notice::persistent(NoticeKind::Warn, warning));
-        app.logs = true;
+        app.log_drawer = LogDrawer::Open {
+            offset_from_bottom: 0,
+            focused: false,
+        };
         let logs: Vec<String> = (0..30).map(|i| format!("log line {i}")).collect();
         let shown = squeezed(&inside(&app, &logs, 100, 18));
         assert!(shown.contains(&squeezed(warning)), "{shown}");
@@ -3815,7 +4317,10 @@ mod tests {
         let mut app = ready();
         let notice = "saved your wallet 0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025 to /home/someone/.config/chibi/keystores/0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025.json, but could not record it in /home/someone/.config/chibi/config.toml: the file is read-only. start with --keystore /home/someone/.config/chibi/keystores/0x17c5185167401eD00cF5F5b2fc97D9BBfDb7D025.json next time.";
         app.notice = Some(Notice::persistent(NoticeKind::Warn, notice));
-        app.logs = true;
+        app.log_drawer = LogDrawer::Open {
+            offset_from_bottom: 0,
+            focused: false,
+        };
         let logs: Vec<String> = (0..30).map(|i| format!("log line {i}")).collect();
         let shown = squeezed(&inside(&app, &logs, 80, 24));
         assert!(shown.contains(&squeezed(notice)), "{shown}");
@@ -3837,13 +4342,16 @@ mod tests {
         app.notice = Some(Notice::persistent(NoticeKind::Warn, notice));
         let tall = sized(&app, &[], 30, 30);
         let tall: Vec<&str> = tall.lines().collect();
-        app.logs = true;
+        app.log_drawer = LogDrawer::Open {
+            offset_from_bottom: 0,
+            focused: false,
+        };
         let logs: Vec<String> = (0..30).map(|i| format!("log line {i}")).collect();
         let shown = sized(&app, &logs, 30, 4);
         let rows: Vec<&str> = shown.lines().collect();
         assert_eq!(rows[0], tall[0], "{shown}");
         assert_eq!(squeezed(&rows[1..3].concat()), squeezed(notice), "{shown}");
-        assert_eq!(rows[3], tall[28], "{shown}");
+        assert_eq!(rows[3], tall[27], "{shown}");
     }
 
     /// Watching WEIHAN, named and holding 3 ETH and 1.5 TKN, and SENDER holding 0.25 ETH.
@@ -3901,7 +4409,7 @@ mod tests {
             .expect(&shown);
         assert!(weihan < sender, "{shown}");
         assert!(shown.contains(HINT), "{shown}");
-        assert!(shown.contains("l logs · q quit"), "{shown}");
+        assert!(shown.contains("l logs · ? help · q quit"), "{shown}");
         for absent in ["from", "amount", "fee", "Enter review"] {
             assert!(!shown.contains(absent), "{absent}\n{shown}");
         }
@@ -3916,7 +4424,14 @@ mod tests {
         app.width = 120;
         let logs: Vec<String> = (0..30).map(|i| format!("log line {i}")).collect();
         for logs_open in [false, true] {
-            app.logs = logs_open;
+            app.log_drawer = if logs_open {
+                LogDrawer::Open {
+                    offset_from_bottom: 0,
+                    focused: false,
+                }
+            } else {
+                LogDrawer::Closed
+            };
             for (width, height) in [(1, 1), (10, 3), (30, 5), (43, 13), (44, 14), (70, 16)] {
                 let shown = sized(&app, &logs, width, height);
                 assert_eq!(shown.lines().count(), usize::from(height));
@@ -3927,10 +4442,18 @@ mod tests {
     #[test]
     fn watching_scrolls_a_list_taller_than_the_body_by_address() {
         let addresses: Vec<Address> = (1..=12).map(Address::with_last_byte).collect();
-        let rows = |at: std::ops::Range<usize>| {
-            addresses[at]
+        let rows = |at: std::ops::Range<usize>, selected: usize| {
+            addresses[at.clone()]
                 .iter()
-                .map(|address| format!("  {}   ? ETH", address.to_checksum(None)))
+                .enumerate()
+                .map(|(offset, address)| {
+                    let marker = if at.start + offset == selected {
+                        "▸"
+                    } else {
+                        " "
+                    };
+                    format!("{marker} {}   ? ETH", address.to_checksum(None))
+                })
                 .collect::<Vec<_>>()
         };
         let shown = |app: &App| {
@@ -3941,33 +4464,33 @@ mod tests {
         };
         let hint = format!("  {TOKENS_UNPROVEN}");
         let hint = hint.as_str();
-        let footer = "up/down scroll · l logs · q quit";
+        let footer = "↑↓ select · c copy · r recv · l logs · ? help · q quit";
         let mut app = watching_only(&addresses);
         let mut expected = vec![String::new()];
-        expected.extend(rows(0..7));
+        expected.extend(rows(0..7, 0));
         expected.extend(["  ↓ 5 more", "", hint, footer].map(str::to_owned));
         assert_eq!(shown(&app), expected);
 
-        for _ in 0..3 {
+        // Moving to index 7 scrolls the viewport by 1 so the selected row stays visible.
+        for _ in 0..7 {
             app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         }
-        let mut expected = vec!["  ↑ 3 more".to_owned()];
-        expected.extend(rows(3..10));
-        expected.extend(["  ↓ 2 more", "", hint, footer].map(str::to_owned));
+        let mut expected = vec!["  ↑ 1 more".to_owned()];
+        expected.extend(rows(1..8, 7));
+        expected.extend(["  ↓ 4 more", "", hint, footer].map(str::to_owned));
         assert_eq!(shown(&app), expected);
 
+        // Moving to the end clamps at the last address and fills the viewport from index 4..12.
         for _ in 0..20 {
             app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         }
-        let mut expected = vec!["  ↑ 11 more".to_owned()];
-        expected.extend(rows(11..12));
-        expected.extend(["", hint].map(str::to_owned));
-        expected.extend(vec![String::new(); 7]);
-        expected.push(footer.to_owned());
+        let mut expected = vec!["  ↑ 4 more".to_owned()];
+        expected.extend(rows(4..12, 11));
+        expected.extend(["", hint, footer].map(str::to_owned));
         assert_eq!(shown(&app), expected);
 
         app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        assert_eq!(shown(&app)[0], "  ↑ 10 more");
+        assert_eq!(shown(&app)[0], "  ↑ 4 more");
         for (width, height) in [(1, 1), (10, 3), (30, 5), (43, 13), (44, 14)] {
             assert_eq!(
                 sized(&app, &[], width, height).lines().count(),
@@ -3981,6 +4504,7 @@ mod tests {
         let address = |name: &'static str| Row::Form {
             label: Span::raw(name),
             values: (0..9).map(|i| Span::raw(format!("{i} TOKEN"))).collect(),
+            base: Style::new(),
         };
         let hint = || vec![Row::Text(Line::raw("hint"))];
         let text = |list: WatchList, height: u16| {
@@ -4016,7 +4540,10 @@ mod tests {
                 name: None,
             },
         )]);
-        app.logs = true;
+        app.log_drawer = LogDrawer::Open {
+            offset_from_bottom: 0,
+            focused: false,
+        };
         let shown = inside(&app, &[], 80, 24);
         assert!(shown.contains(&WEIHAN.to_checksum(None)), "{shown}");
     }
@@ -4029,10 +4556,11 @@ mod tests {
             for address in &app.watched {
                 assert!(shown.contains(&address.0.to_checksum(None)), "{shown}");
             }
-            for absent in ["↑", "↓", "up/down scroll"] {
+            for absent in ["  ↑ ", "  ↓ "] {
                 assert!(!shown.contains(absent), "{absent}\n{shown}");
             }
-            assert!(shown.contains("l logs · q quit"), "{shown}");
+            assert!(shown.contains("↑↓ select · c copy · r recv"), "{shown}");
+            assert!(shown.contains("l logs · ? help · q quit"), "{shown}");
         }
     }
 
@@ -4060,15 +4588,16 @@ mod tests {
         }
     }
 
-    /// Presses `code` the way the control loop does: storing where the details drawn end
+    /// Presses `code` the way the control loop does: storing where the scrollable overlays end
     /// first.
     fn press(app: &mut App, code: KeyCode) {
         app.set_detail_end(detail_end(app));
+        app.set_help_end(help_end(app));
         app.key(KeyEvent::new(code, KeyModifiers::NONE));
     }
 
     fn with_history(mut app: App) -> App {
-        app.history = Some(HistoryPane::default());
+        app.history = Some(HistoryCache::default());
         app
     }
 
@@ -4077,12 +4606,18 @@ mod tests {
     /// An entry of block `number` with `cells` in column order.
     fn entry(number: u64, cells: [&str; 7], warning: bool) -> activity::Entry {
         let [tx, block, age, from, to, amount, fee] = cells.map(str::to_owned);
+        let is_tx = tx.starts_with("0x");
         activity::Entry {
             key: activity::EntryKey {
                 number,
                 at: At::Tx(0),
                 nth: 0,
             },
+            hash: is_tx.then(|| {
+                alloy_primitives::TxHash::with_last_byte(u8::try_from(number % 256).unwrap())
+            }),
+            counterparty: (!warning && is_tx && to != "you")
+                .then_some(address!("0xd72A04f52788544702EA111E54B4B226Fd328146")),
             cells: Cells {
                 tx,
                 block,
@@ -4287,15 +4822,24 @@ mod tests {
             }),
         );
         let rows = inside_rows(&app, 120, 30);
-        assert_eq!(rows[..4], ["", account, &format!("  {COVERAGE}"), ""]);
+        assert_eq!(
+            rows[..4],
+            [
+                "",
+                &format!("{account}   1 / 5"),
+                &format!("  {COVERAGE}"),
+                ""
+            ]
+        );
         assert_eq!(rows[4..11], marked(&AT_112, 0), "{rows:#?}");
         assert_eq!(
             rows.last().unwrap(),
-            "up/down choose · Enter details · h/Esc close · l logs · q quit"
+            "↑↓ choose · Enter detail · c hash · h/Esc close · l logs · q quit"
         );
 
         press(&mut app, KeyCode::Down);
         let rows = inside_rows(&app, 120, 30);
+        assert_eq!(rows[1], format!("{account}   2 / 5"));
         assert_eq!(rows[4..11], marked(&AT_112, 1), "{rows:#?}");
         press(&mut app, KeyCode::Esc);
         assert!(inside(&app, &[], 120, 30).contains("▸ amount"));
@@ -4349,7 +4893,10 @@ mod tests {
             ],
             "{rows:#?}"
         );
-        assert_eq!(rows.last().unwrap(), "Esc back · h close · l logs · q quit");
+        assert_eq!(
+            rows.last().unwrap(),
+            "Esc back · c hash · e link · s send · h close · l logs · q quit"
+        );
 
         press(&mut app, KeyCode::Down);
         assert_eq!(inside_rows(&app, 120, 30), rows);
@@ -4367,9 +4914,7 @@ mod tests {
         let mut app = read(watching(), WEIHAN, five_entries());
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Char('h'));
-        if let Some(pane) = &mut app.history {
-            pane.mode = HistoryMode::Detail { first: 0 };
-        }
+        app.overlay = Overlay::History(HistoryView::Detail { first: 0 });
         let rows = inside_rows(&app, 120, 30);
         assert_eq!(
             rows[..3],
@@ -4395,7 +4940,7 @@ mod tests {
         assert_eq!(
             body(&app)[..3],
             [
-                "",
+                "  lines 1–10/13",
                 "  transaction",
                 "    0x671eb606000de4305cab87a0f6b334fef8ac4be6e994536e05586d7752e24543"
             ]
@@ -4456,9 +5001,9 @@ mod tests {
         (app.width, app.height) = (80, 8);
         press(&mut app, KeyCode::Char('h'));
         press(&mut app, KeyCode::Enter);
-        let first = |app: &App| match app.history_mode() {
-            HistoryMode::Detail { first } => Some(first),
-            HistoryMode::Closed | HistoryMode::List => None,
+        let first = |app: &App| match app.history_view() {
+            Some(HistoryView::Detail { first }) => Some(first),
+            None | Some(HistoryView::List) => None,
         };
         press(&mut app, KeyCode::Up);
         assert_eq!(first(&app), Some(0));
@@ -4616,14 +5161,18 @@ mod tests {
         let cases = [
             (
                 ready(),
-                "Enter review · l logs",
-                "h history · l logs · q quit",
+                "r recv · l logs · ? help · q quit",
+                "r recv · h history · l logs · ? help · q quit",
             ),
-            (watching(), "l logs · q quit", "h history · l logs · q quit"),
+            (
+                watching(),
+                "↑↓ select · c copy · r recv · l logs · ? help · q quit",
+                "↑↓ select · c copy · r recv · h history · l logs · ? help · q quit",
+            ),
             (
                 watching_only(&twelve),
-                "up/down scroll · l logs · q quit",
-                "up/down scroll · h history · l logs · q quit",
+                "↑↓ select · c copy · r recv · l logs · ? help · q quit",
+                "↑↓ select · c copy · r recv · h history · l logs · ? help · q quit",
             ),
         ];
         for (app, off, on) in cases {
@@ -4699,7 +5248,7 @@ mod tests {
         let expected = |shown: usize| {
             let mut rows = vec!["  recent activity"];
             rows.extend(&AT_72[..=shown]);
-            rows.push("↑↓ field · ctrl+u clear · Enter review · h history · l logs · q quit");
+            rows.push("↑↓ field · Enter review · r recv · h history · l logs · ? help · q quit");
             Some(to_strings(&rows))
         };
         let rows = inside_rows(&app, 80, 20);
@@ -4817,7 +5366,12 @@ mod tests {
                 }
             }
         };
-        let logs = vec!["INFO starting".to_owned()];
+        let logs = vec![
+            "2026-10-21T12:00:00Z ERROR chibi: boom".to_owned(),
+            "2026-10-21T12:00:01Z  WARN chibi: caution".to_owned(),
+            "2026-10-21T12:00:02Z  INFO chibi: starting".to_owned(),
+            "2026-10-21T12:00:03Z DEBUG chibi: detail".to_owned(),
+        ];
 
         let mut unlock = App::new(Network::Sepolia, 11_155_111, REGISTRY, true);
         unlock.color_profile = ColorProfile::Plain;
@@ -4857,7 +5411,10 @@ mod tests {
         let mut form = read(ready(), SENDER, five_entries());
         form.color_profile = ColorProfile::Plain;
         form.width = 120;
-        form.logs = true;
+        form.log_drawer = LogDrawer::Open {
+            offset_from_bottom: 0,
+            focused: false,
+        };
         form.telemetry.rpc_url = Some("http://127.0.0.1:8545".to_owned());
         form.pinned(8, 14, false);
         form.sending = Some(Sending {
@@ -4888,12 +5445,30 @@ mod tests {
         form.form.to.set(TKN.address.to_checksum(None));
         assert_zero_color("ready-warning", &form, &logs);
 
-        form.form.picker = Some(Picker {
+        form.overlay = Overlay::TokenPicker(Picker {
             filter: TextInput::new(),
             highlighted: Asset::Eth,
         });
         assert_zero_color("picker", &form, &logs);
-        form.form.picker = None;
+        form.overlay = Overlay::None;
+
+        form.overlay = Overlay::Receive(ReceiveModal {
+            account: SENDER,
+            ens_name: Some("weihan.eth".to_owned()),
+            selected: 0,
+        });
+        assert_zero_color("receive", &form, &logs);
+
+        form.overlay = Overlay::Help { scroll: 0 };
+        assert_zero_color("help", &form, &logs);
+        form.overlay = Overlay::None;
+
+        form.log_drawer = LogDrawer::Open {
+            offset_from_bottom: 1,
+            focused: true,
+        };
+        assert_zero_color("focused-logs", &form, &logs);
+        form.log_drawer.unfocus();
 
         press(&mut form, KeyCode::Char('h'));
         assert_zero_color("history-list", &form, &logs);
@@ -4989,7 +5564,7 @@ mod tests {
     fn the_token_picker_uses_a_rounded_border_and_selected_row_style() {
         let mut app = on_the_token_row();
         app.color_profile = ColorProfile::TrueColor;
-        app.form.picker = Some(Picker {
+        app.overlay = Overlay::TokenPicker(Picker {
             filter: TextInput::new(),
             highlighted: app.assets()[2],
         });
@@ -5219,7 +5794,7 @@ mod tests {
         unlock.password.paste("s3cr3t!", false);
         unlock.password.move_left();
         unlock.password.move_left();
-        let view = View::new(&unlock, Vec::new(), Instant::now());
+        let view = View::new(&unlock, LogSnapshot::default(), Instant::now());
         let debug = format!("{view:?}");
         assert!(!debug.contains("s3cr3t!"), "{debug}");
         let buffer = drawn(&unlock, &[], 120, 40);
@@ -5381,7 +5956,7 @@ mod tests {
             for field in [Field::Token, Field::Amount, Field::To] {
                 let mut app = ready();
                 if history_on {
-                    app.history = Some(HistoryPane::default());
+                    app.history = Some(HistoryCache::default());
                 }
                 app.form.field = field;
                 for (width, height) in [(80, 24), (120, 40)] {
@@ -5482,5 +6057,240 @@ mod tests {
             !rows.iter().any(|row| row.contains("Esc dismiss")),
             "{rows:#?}"
         );
+    }
+
+    #[test]
+    fn receive_modal_renders_grouped_checksum_network_rpc_and_ens_in_rounded_frame() {
+        let mut app = ready();
+        app.color_profile = ColorProfile::TrueColor;
+        app.telemetry.rpc_url = Some("http://127.0.0.1:8545".to_owned());
+        app.balances(Balances {
+            name: Some("weihan.eth".to_owned()),
+            ..app.balances.clone()
+        });
+        app.overlay = Overlay::Receive(ReceiveModal {
+            account: WEIHAN,
+            ens_name: Some("weihan.eth".to_owned()),
+            selected: 0,
+        });
+        let buffer = drawn(&app, &[], 80, 24);
+        let text = inside(&app, &[], 80, 24);
+        assert!(text.contains("receive"), "{text}");
+        assert!(text.contains("sepolia (chain id 11155111)"), "{text}");
+        assert!(
+            text.contains("▸ [1] address  0x3499ddf9E66b53Ca484554d5309Bf32521AAE5a7"),
+            "{text}"
+        );
+        assert!(
+            text.contains("0x3499 ddf9 E66b 53Ca 4845 54d5 309B f325 21AA E5a7"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[2] rpc      http://127.0.0.1:8545"),
+            "{text}"
+        );
+        assert!(text.contains("[3] ens      weihan.eth"), "{text}");
+        // Grouped checksum line is dim, modal border uses BRAND_ORANGE.
+        let group_y = (0..24)
+            .find(|&y| row_from(&buffer, 0, y).contains("0x3499 ddf9"))
+            .unwrap();
+        let group_x = (0..80)
+            .find(|&x| row_from(&buffer, x, group_y).starts_with("0x3499 ddf9"))
+            .unwrap();
+        assert!(buffer[(group_x, group_y)].modifier.contains(Modifier::DIM));
+        let corner = (4..76)
+            .flat_map(|x| (2..22).map(move |y| (x, y)))
+            .find(|&at| buffer[at].symbol() == "╭")
+            .expect("receive modal border");
+        assert_eq!(buffer[corner].fg, theme::BRAND_ORANGE);
+    }
+
+    #[test]
+    fn help_modal_renders_shortcuts_telemetry_and_scrolls_matching_help_end() {
+        let mut app = ready();
+        app.color_profile = ColorProfile::TrueColor;
+        (app.width, app.height) = (80, 20);
+        app.telemetry.rpc_url = Some("http://127.0.0.1:8545".to_owned());
+        app.health_at(11_941_326, 12, 2, Instant::now());
+        press(&mut app, KeyCode::Char('?'));
+
+        let end = help_end(&app);
+        assert!(end > 0, "help should scroll at 80x20: {end}");
+        let top = inside(&app, &[], 80, 20);
+        assert!(top.contains("help"), "{top}");
+        assert!(top.contains("Navigation"), "{top}");
+        assert!(top.contains("lines 1–"), "{top}");
+
+        // Scroll to the bottom with G -> Node telemetry appears at the end.
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.overlay, Overlay::Help { scroll: end });
+        let bottom = inside(&app, &[], 80, 20);
+        assert!(bottom.contains("#11,941,326"), "{bottom}");
+        assert!(bottom.contains("2/12 snap"), "{bottom}");
+        assert!(bottom.contains("http://127.0.0.1:8545"), "{bottom}");
+    }
+
+    #[test]
+    fn log_drawer_renders_level_tints_focus_border_and_scrolled_window() {
+        let mut app = ready();
+        app.color_profile = ColorProfile::TrueColor;
+        app.log_drawer = LogDrawer::Open {
+            offset_from_bottom: 10,
+            focused: true,
+        };
+        let mut logs: Vec<String> = (0..30).map(|i| format!("INFO line {i}")).collect();
+        logs[10] = "2026-10-21T12:00:00Z ERROR chibi: peer failed".to_owned();
+        logs[11] = "2026-10-21T12:00:01Z  WARN chibi: slow reply".to_owned();
+        logs[12] = "2026-10-21T12:00:02Z  INFO chibi: head advanced".to_owned();
+        logs[13] = "2026-10-21T12:00:03Z DEBUG chibi: snap detail".to_owned();
+
+        let buffer = drawn(&app, &logs, 120, 40);
+        let text = inside(&app, &logs, 120, 40);
+        assert!(text.contains("log · 11–20/30 (↑10)"), "{text}");
+        assert!(text.contains("ERROR chibi: peer failed"), "{text}");
+        assert!(text.contains("WARN chibi: slow reply"), "{text}");
+        assert!(text.contains("INFO chibi: head advanced"), "{text}");
+        assert!(text.contains("DEBUG chibi: snap detail"), "{text}");
+        assert!(!text.contains("INFO line 29"), "{text}");
+
+        let cell_of = |needle: &str| {
+            let (x, y) = (0..40)
+                .flat_map(|y| (0..120).map(move |x| (x, y)))
+                .find(|&(x, y)| row_from(&buffer, x, y).starts_with(needle))
+                .unwrap_or_else(|| panic!("missing {needle}\n{text}"));
+            buffer[(x, y)].clone()
+        };
+        assert_eq!(cell_of("2026-10-21T12:00:00Z ERROR").fg, theme::CORAL_ERR);
+        assert_eq!(cell_of("2026-10-21T12:00:01Z  WARN").fg, theme::GOLD_WARN);
+        assert_eq!(cell_of("INFO chibi: head advanced").fg, theme::PERIWINKLE);
+        assert!(
+            cell_of("2026-10-21T12:00:03Z DEBUG")
+                .modifier
+                .contains(Modifier::DIM)
+        );
+        // Focused drawer border uses BRAND_ORANGE.
+        let border_y = (0..40)
+            .find(|&y| row_from(&buffer, 0, y).contains("log · 11–20/30"))
+            .unwrap();
+        let rule_x = (4..116)
+            .find(|&x| buffer[(x, border_y)].symbol() == "─")
+            .unwrap();
+        assert_eq!(buffer[(rule_x, border_y)].fg, theme::BRAND_ORANGE);
+    }
+
+    #[test]
+    fn detail_footer_omits_s_on_bait_withdrawal_and_watch_mode() {
+        let mut app = read(ready(), SENDER, five_entries());
+        press(&mut app, KeyCode::Char('h'));
+        // Entry 0: normal transfer with counterparty -> shows c hash, e link, s send.
+        press(&mut app, KeyCode::Enter);
+        let normal = inside_rows(&app, 120, 30);
+        assert_eq!(
+            normal.last().unwrap(),
+            "Esc back · c hash · e link · s send · h close · l logs · q quit"
+        );
+        press(&mut app, KeyCode::Esc);
+
+        // Entry 2: withdrawal -> no hash, no counterparty -> omits c, e, s.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        let withdrawal = inside_rows(&app, 120, 30);
+        assert_eq!(
+            withdrawal.last().unwrap(),
+            "Esc back · h close · l logs · q quit"
+        );
+        press(&mut app, KeyCode::Esc);
+
+        // Entry 3: bait row -> has hash, warning=true -> shows c, e, omits s!
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        let bait = inside_rows(&app, 120, 30);
+        assert_eq!(
+            bait.last().unwrap(),
+            "Esc back · c hash · e link · h close · l logs · q quit"
+        );
+
+        // Watch-only mode on Entry 0 -> omits s even with counterparty.
+        let mut watch = read(watching(), WEIHAN, five_entries());
+        press(&mut watch, KeyCode::Char('h'));
+        press(&mut watch, KeyCode::Enter);
+        let watch_detail = inside_rows(&watch, 120, 30);
+        assert_eq!(
+            watch_detail.last().unwrap(),
+            "Esc back · c hash · e link · h close · l logs · q quit"
+        );
+    }
+
+    #[test]
+    fn unit_5_overlays_and_focused_logs_keep_single_line_footers_at_80x24_and_120x40() {
+        let assert_one_line = |name: &str, app: &App| {
+            for (w, h) in [(80, 24), (120, 40)] {
+                let theme = Theme::new(app.color_profile);
+                let pane = log_pane(app.log_drawer.is_open());
+                let area = inner(Rect::new(0, 0, w, h), pane);
+                let hints = keys(app);
+                let lines = footer_lines(&hints, area.width, theme);
+                assert_eq!(
+                    lines.len(),
+                    1,
+                    "{name} wrapped footer at {w}x{h} (width={}): {lines:?}",
+                    area.width
+                );
+            }
+        };
+
+        let mut app = read(ready(), SENDER, five_entries());
+        app.telemetry.rpc_url = Some("http://127.0.0.1:8545".to_owned());
+        assert_one_line("ready-amount", &app);
+        app.form.field = Field::Token;
+        assert_one_line("ready-token", &app);
+        app.form.field = Field::To;
+        assert_one_line("ready-to", &app);
+        app.form.field = Field::Amount;
+
+        app.overlay = Overlay::Receive(ReceiveModal {
+            account: SENDER,
+            ens_name: Some("weihan.eth".to_owned()),
+            selected: 0,
+        });
+        assert_one_line("receive", &app);
+
+        app.overlay = Overlay::Help { scroll: 0 };
+        assert_one_line("help", &app);
+
+        app.overlay = Overlay::History(HistoryView::List);
+        assert_one_line("history-list", &app);
+
+        app.overlay = Overlay::History(HistoryView::Detail { first: 0 });
+        assert_one_line("history-detail", &app);
+
+        app.overlay = Overlay::None;
+        app.log_drawer = LogDrawer::Open {
+            offset_from_bottom: 0,
+            focused: true,
+        };
+        assert_one_line("log-drawer-focused", &app);
+        app.log_drawer = LogDrawer::Closed;
+
+        app.health_at(101, 4, 0, Instant::now());
+        assert_one_line("paused-with-history", &app);
+
+        let watch = read(watching(), WEIHAN, five_entries());
+        assert_one_line("watching-with-history", &watch);
+
+        let mut sending_app = read(ready(), SENDER, five_entries());
+        sending_app.screen = Screen::Sending;
+        sending_app.sending = Some(Sending {
+            draft: Draft {
+                asset: Asset::Eth,
+                to: WEIHAN,
+                amount: U256::from(1_000_000_000u64),
+            },
+            hash: Some(alloy_primitives::TxHash::ZERO),
+            state: SendState::Succeeded,
+            pending_heads: 0,
+        });
+        assert_one_line("sending-verified-with-history", &sending_app);
     }
 }
