@@ -17,8 +17,7 @@ mod tui;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use alloy_primitives::Address;
@@ -28,11 +27,14 @@ use chibi_node::{Disk, History, Network, NodeError, Snapshot, Token, read_snapsh
 use clap::{Parser, Subcommand};
 use eyre::WrapErr;
 
-use crate::activity::{ETH_DECIMALS, activity_line, coverage_line, format_units, unix_now};
+use crate::activity::{
+    ETH_DECIMALS, activity_line, ago, coverage_line, format_units, grouped, unix_now,
+};
 use crate::config::{absolute_path, default_config_path, process_env};
 use crate::init::InitArgs;
 use crate::names::printable;
 use crate::run::{NodeArgs, WalletArgs};
+use crate::style::{CliStyle, ColorProfile};
 
 /// Activities `chibi status` shows per account.
 const RECENT: usize = 5;
@@ -136,12 +138,17 @@ fn status(target: &Target, path: &Path, named: bool) -> eyre::Result<()> {
         Some(snapshot) => read_histories(&data_dir, snapshot)?,
         None => BTreeMap::new(),
     };
+    let style = CliStyle::new(ColorProfile::detect_cli(
+        io::stdout().is_terminal(),
+        process_env,
+    ));
     let written = write_full_status(
         &mut io::stdout().lock(),
         running.as_ref(),
         snapshot.as_ref(),
         &histories,
         network,
+        style,
     );
     match written {
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
@@ -185,8 +192,9 @@ fn write_full_status<W: Write>(
     snapshot: Option<&Snapshot>,
     histories: &BTreeMap<Address, View>,
     network: Network,
+    style: CliStyle,
 ) -> io::Result<()> {
-    write_running(output, running)?;
+    write_running(output, running, style)?;
     match snapshot {
         Some(snapshot) => write_status(
             output,
@@ -194,28 +202,55 @@ fn write_full_status<W: Write>(
             histories,
             network.spec().tokens,
             unix_now(),
+            style,
         ),
         None => writeln!(
             output,
-            "no snapshot for {network} yet; it is saved once `chibi node` or `chibi wallet` verifies its first head"
+            "{}",
+            style.muted(format_args!(
+                "no snapshot for {network} yet; it is saved once `chibi node` or `chibi wallet` verifies its first head"
+            ))
         ),
     }
 }
 
-fn write_running<W: Write>(output: &mut W, running: Option<&Holder>) -> io::Result<()> {
+fn write_running<W: Write>(
+    output: &mut W,
+    running: Option<&Holder>,
+    style: CliStyle,
+) -> io::Result<()> {
     match running {
         Some(Holder {
             pid,
             endpoint: Some(url),
-        }) => writeln!(output, "running (pid {pid}), JSON-RPC {url}"),
+        }) if style.is_plain() => writeln!(output, "running (pid {pid}), JSON-RPC {url}"),
+        Some(Holder {
+            pid,
+            endpoint: Some(url),
+        }) => writeln!(
+            output,
+            "{} (pid {pid}), JSON-RPC {}",
+            style.verified("● running"),
+            style.info(url),
+        ),
+        Some(Holder {
+            pid,
+            endpoint: None,
+        }) if style.is_plain() => writeln!(
+            output,
+            "running (pid {pid}), starting; JSON-RPC is served once the first head is verified"
+        ),
         Some(Holder {
             pid,
             endpoint: None,
         }) => writeln!(
             output,
-            "running (pid {pid}), starting; JSON-RPC is served once the first head is verified"
+            "{} (pid {pid}), {}; JSON-RPC is served once the first head is verified",
+            style.verified("● running"),
+            style.warning("starting"),
         ),
-        None => writeln!(output, "not running"),
+        None if style.is_plain() => writeln!(output, "not running"),
+        None => writeln!(output, "{}", style.muted("○ not running")),
     }
 }
 
@@ -225,22 +260,26 @@ fn write_status<W: Write>(
     histories: &BTreeMap<Address, View>,
     registry: &[Token],
     now: u64,
+    style: CliStyle,
 ) -> io::Result<()> {
+    let head = grouped(snapshot.block.number);
+    let saved = ago(now.saturating_sub(snapshot.saved_at));
     writeln!(
         output,
-        "{} head {} (saved {} ago, not re-verified)",
-        snapshot.network,
-        snapshot.block.number,
-        Age(now.saturating_sub(snapshot.saved_at))
+        "{} {}",
+        style.brand(format_args!("{} head {head}", snapshot.network)),
+        style.muted(format_args!("(saved {saved}, not re-verified)")),
     )?;
     for holding in &snapshot.holdings {
+        writeln!(output)?;
         write!(output, "{}", holding.address)?;
         if let Some(name) = holding.name.as_deref().filter(|name| printable(name)) {
-            write!(output, " {name}")?;
+            write!(output, " {}", style.bold(name))?;
         }
+        writeln!(output)?;
         match holding.balance {
-            Some(balance) => write!(output, "   {} ETH", format_units(balance, ETH_DECIMALS))?,
-            None => write!(output, "   ? ETH")?,
+            Some(balance) => write!(output, "  {} ETH", format_units(balance, ETH_DECIMALS))?,
+            None => write!(output, "  {}", style.muted("? ETH"))?,
         }
         for (symbol, amount) in &holding.tokens {
             let decimals = registry
@@ -251,50 +290,77 @@ fn write_status<W: Write>(
                 (Some(amount), Some(decimals)) => {
                     write!(output, "   {} {symbol}", format_units(*amount, decimals))?;
                 }
-                (Some(amount), None) => write!(output, "   {amount} {symbol} (base units)")?,
-                (None, _) => write!(output, "   ? {symbol}")?,
+                (Some(amount), None) => write!(
+                    output,
+                    "   {amount} {symbol} {}",
+                    style.muted("(base units)")
+                )?,
+                (None, _) => write!(output, "   {}", style.muted(format_args!("? {symbol}")))?,
             }
         }
         writeln!(output)?;
         if let Some(history) = histories.get(&holding.address) {
             let check = send_check(&history.coverage, snapshot.network.spec().chain_id());
-            writeln!(output, "  {}", coverage_line(&history.coverage, &check))?;
+            writeln!(
+                output,
+                "  {}",
+                style.muted(coverage_line(&history.coverage, &check))
+            )?;
             for activity in &history.activities {
-                writeln!(
-                    output,
-                    "  {}",
-                    activity_line(activity, holding.address, registry, now)
-                )?;
+                write_activity_line(output, activity, holding.address, registry, now, style)?;
             }
         }
     }
     if !snapshot.contracts.is_empty() {
-        writeln!(output, "contracts")?;
+        writeln!(output)?;
+        writeln!(output, "{}", style.muted("contracts"))?;
     }
     for contract in &snapshot.contracts {
         writeln!(output, "{}", contract.address)?;
         for (slot, value) in &contract.slots {
             match value {
                 Some(value) => writeln!(output, "  {slot:#x} = {value:#x}")?,
-                None => writeln!(output, "  {slot:#x} = ?")?,
+                None => writeln!(output, "  {slot:#x} = {}", style.muted("?"))?,
             }
         }
     }
     Ok(())
 }
 
-/// A duration in seconds, shown in its largest whole unit.
-struct Age(u64);
-
-impl fmt::Display for Age {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let seconds = self.0;
-        match seconds {
-            0..60 => write!(f, "{seconds}s"),
-            60..3_600 => write!(f, "{}m", seconds / 60),
-            3_600..86_400 => write!(f, "{}h", seconds / 3_600),
-            86_400.. => write!(f, "{}d", seconds / 86_400),
-        }
+/// Writes one indented activity line, styling its metadata dimly and tinting inflows,
+/// outflows, failed sends, and address-poisoning bait warnings when `style` allows colour.
+fn write_activity_line<W: Write>(
+    output: &mut W,
+    activity: &chibi_core::history::Activity,
+    account: Address,
+    registry: &[Token],
+    now: u64,
+    style: CliStyle,
+) -> io::Result<()> {
+    let line = activity_line(activity, account, registry, now);
+    if style.is_plain() {
+        return writeln!(output, "  {line}");
+    }
+    let meta = format!(
+        "{}  {}",
+        grouped(activity.number),
+        ago(now.saturating_sub(activity.timestamp)),
+    );
+    let prefix = format!("{meta}  ");
+    let Some(effect) = line.strip_prefix(&prefix) else {
+        return writeln!(output, "  {line}");
+    };
+    write!(output, "  {}  ", style.muted(meta))?;
+    if effect.contains("zero transfer you did not send") {
+        writeln!(output, "{}", style.danger(format_args!("⚠ {effect}")))
+    } else if effect.starts_with("failed send") {
+        writeln!(output, "{}", style.danger(effect))
+    } else if effect.starts_with('+') {
+        writeln!(output, "{}", style.verified(effect))
+    } else if effect.starts_with('-') {
+        writeln!(output, "{}", style.outflow(effect))
+    } else {
+        writeln!(output, "{effect}")
     }
 }
 
@@ -316,26 +382,46 @@ mod tests {
 
     #[test]
     fn status_line_names_the_pid_and_the_url_the_running_chibi_serves() {
-        let line = |running: Option<Holder>| {
+        let line = |running: Option<Holder>, style: CliStyle| {
             let mut output = Vec::new();
-            write_running(&mut output, running.as_ref()).unwrap();
+            write_running(&mut output, running.as_ref(), style).unwrap();
             String::from_utf8(output).unwrap()
         };
         assert_eq!(
-            line(Some(Holder {
-                pid: 4242,
-                endpoint: Some("http://chibi.local:8745".to_owned()),
-            })),
+            line(
+                Some(Holder {
+                    pid: 4242,
+                    endpoint: Some("http://chibi.local:8745".to_owned()),
+                }),
+                CliStyle::plain()
+            ),
             "running (pid 4242), JSON-RPC http://chibi.local:8745\n"
         );
         assert_eq!(
-            line(Some(Holder {
-                pid: 7,
-                endpoint: None,
-            })),
+            line(
+                Some(Holder {
+                    pid: 7,
+                    endpoint: None,
+                }),
+                CliStyle::plain()
+            ),
             "running (pid 7), starting; JSON-RPC is served once the first head is verified\n"
         );
-        assert_eq!(line(None), "not running\n");
+        assert_eq!(line(None, CliStyle::plain()), "not running\n");
+
+        let running_tc = line(
+            Some(Holder {
+                pid: 4242,
+                endpoint: Some("http://chibi.local:8745".to_owned()),
+            }),
+            CliStyle::new(ColorProfile::TrueColor),
+        );
+        assert!(running_tc.contains("\x1b[38;2;88;176;122m● running\x1b[0m"));
+        assert!(running_tc.contains("(pid 4242), JSON-RPC "));
+        assert!(running_tc.contains("\x1b[38;2;126;168;224mhttp://chibi.local:8745\x1b[0m"));
+
+        let stopped_ansi = line(None, CliStyle::new(ColorProfile::Ansi16));
+        assert_eq!(stopped_ansi, "\x1b[2m○ not running\x1b[0m\n");
     }
 
     fn hash(number: u64) -> B256 {
@@ -451,7 +537,15 @@ mod tests {
     fn status_of(dir: &Path, snapshot: &Snapshot) -> String {
         let histories = read_histories(dir, snapshot).unwrap();
         let mut output = Vec::new();
-        write_status(&mut output, snapshot, &histories, &[], 10_008).unwrap();
+        write_status(
+            &mut output,
+            snapshot,
+            &histories,
+            &[],
+            10_008,
+            CliStyle::plain(),
+        )
+        .unwrap();
         String::from_utf8(output).unwrap()
     }
 
@@ -464,29 +558,60 @@ mod tests {
         chibi_node::fixture::record_history(&disk, BlockNumHash::new(100, hash(100)), &blocks)
             .unwrap();
         let snapshot = watching_alice_and_bob();
+        let plain = status_of(dir.path(), &snapshot);
+        assert!(!plain.contains('\x1b'), "{plain:?}");
         assert_eq!(
-            status_of(dir.path(), &snapshot),
+            plain,
             format!(
-                "sepolia head 107 (saved 8s ago, not re-verified)\n\
-                 {ALICE}   1.00 ETH\n\
+                "sepolia head 107 (saved 8 s ago, not re-verified)\n\
+                 \n\
+                 {ALICE}\n\
+                 \x20 1.00 ETH\n\
                  \x20 history since block 101 · gaps: none · no sends found\n\
                  \x20 107  2 h ago  +0.001 ETH from 0x00000000000000000000000000000000000000B0\n\
                  \x20 106  2 h ago  +0.50 ETH withdrawal (validator 106)\n\
                  \x20 105  2 h ago  +0.50 ETH withdrawal (validator 105)\n\
                  \x20 104  2 h ago  +0.50 ETH withdrawal (validator 104)\n\
                  \x20 103  2 h ago  +0.50 ETH withdrawal (validator 103)\n\
-                 {BOB}   ? ETH\n\
+                 \n\
+                 {BOB}\n\
+                 \x20 ? ETH\n\
                  \x20 no history yet\n"
             )
+        );
+
+        let histories = read_histories(dir.path(), &snapshot).unwrap();
+        let mut colored = Vec::new();
+        write_status(
+            &mut colored,
+            &snapshot,
+            &histories,
+            &[],
+            10_008,
+            CliStyle::new(ColorProfile::TrueColor),
+        )
+        .unwrap();
+        let colored = String::from_utf8(colored).unwrap();
+        assert!(colored.contains("\x1b[1;38;2;232;138;56msepolia head 107\x1b[0m"));
+        assert!(colored.contains("\x1b[2m? ETH\x1b[0m"));
+        assert!(
+            colored.contains(
+                "\x1b[38;2;88;176;122m+0.001 ETH from 0x00000000000000000000000000000000000000B0\x1b[0m"
+            ),
+            "{colored}"
         );
     }
 
     #[test]
     fn status_without_history_prints_only_the_snapshot() {
         let before = format!(
-            "sepolia head 107 (saved 8s ago, not re-verified)\n\
-             {ALICE}   1.00 ETH\n\
-             {BOB}   ? ETH\n"
+            "sepolia head 107 (saved 8 s ago, not re-verified)\n\
+             \n\
+             {ALICE}\n\
+             \x20 1.00 ETH\n\
+             \n\
+             {BOB}\n\
+             \x20 ? ETH\n"
         );
         let snapshot = watching_alice_and_bob();
         let dir = tempfile::tempdir().unwrap();
@@ -529,15 +654,134 @@ mod tests {
             &BTreeMap::new(),
             Network::Sepolia.spec().tokens,
             1_008,
+            CliStyle::plain(),
         )
         .unwrap();
+        let plain = String::from_utf8(output).unwrap();
+        assert!(!plain.contains('\x1b'), "{plain:?}");
         assert_eq!(
-            String::from_utf8(output).unwrap(),
+            plain,
             format!(
-                "sepolia head 9318211 (saved 8s ago, not re-verified)\n\
-                 {ALICE} alice.eth   1.2034 ETH   250.00 USDC   5 XYZ (base units)\n\
-                 {BOB}   ? ETH   ? USDC\n"
+                "sepolia head 9,318,211 (saved 8 s ago, not re-verified)\n\
+                 \n\
+                 {ALICE} alice.eth\n\
+                 \x20 1.2034 ETH   250.00 USDC   5 XYZ (base units)\n\
+                 \n\
+                 {BOB}\n\
+                 \x20 ? ETH   ? USDC\n"
             )
+        );
+
+        let mut styled = Vec::new();
+        write_status(
+            &mut styled,
+            &snapshot,
+            &BTreeMap::new(),
+            Network::Sepolia.spec().tokens,
+            1_008,
+            CliStyle::new(ColorProfile::TrueColor),
+        )
+        .unwrap();
+        let styled = String::from_utf8(styled).unwrap();
+        assert!(styled.contains("\x1b[1malice.eth\x1b[0m"), "{styled}");
+        assert!(styled.contains("\x1b[2m? USDC\x1b[0m"), "{styled}");
+    }
+
+    #[test]
+    fn status_styles_outflows_and_bait_warnings_in_color_mode() {
+        use chibi_core::history::{Activity, Coverage, Effect};
+
+        let usdc = Network::Sepolia
+            .spec()
+            .tokens
+            .iter()
+            .find(|token| token.symbol == "USDC")
+            .unwrap()
+            .address;
+        let bait = Activity {
+            number: 108,
+            at: At::Tx(0),
+            timestamp: 9_880,
+            tx: Some(B256::repeat_byte(0xaa)),
+            sent: false,
+            effect: Effect::Token {
+                token: usdc,
+                from: ALICE,
+                to: BOB,
+                amount: U256::ZERO,
+            },
+        };
+        let outflow = Activity {
+            number: 107,
+            at: At::Tx(0),
+            timestamp: 9_880,
+            tx: Some(B256::repeat_byte(0xbb)),
+            sent: true,
+            effect: Effect::Eth {
+                from: ALICE,
+                to: BOB,
+                amount: U256::from(1_000_000_000_000_000u64),
+            },
+        };
+        let snapshot = Snapshot {
+            network: Network::Sepolia,
+            block: BlockNumHash::new(108, hash(108)),
+            saved_at: 10_000,
+            holdings: vec![Holding {
+                address: ALICE,
+                name: None,
+                balance: Some(U256::from(1_000_000_000_000_000_000u128)),
+                nonce: Some(1),
+                tokens: Vec::new(),
+            }],
+            contracts: Vec::new(),
+        };
+        let histories = BTreeMap::from([(
+            ALICE,
+            View {
+                coverage: Coverage {
+                    account: ALICE,
+                    ranges: Vec::new(),
+                    settled: None,
+                    opens: Vec::new(),
+                    txs: Vec::new(),
+                    nonces: Vec::new(),
+                },
+                activities: vec![bait, outflow],
+            },
+        )]);
+
+        let mut plain = Vec::new();
+        write_status(
+            &mut plain,
+            &snapshot,
+            &histories,
+            Network::Sepolia.spec().tokens,
+            10_000,
+            CliStyle::plain(),
+        )
+        .unwrap();
+        let plain = String::from_utf8(plain).unwrap();
+        assert!(!plain.contains('\x1b'), "{plain:?}");
+
+        let mut colored = Vec::new();
+        write_status(
+            &mut colored,
+            &snapshot,
+            &histories,
+            Network::Sepolia.spec().tokens,
+            10_000,
+            CliStyle::new(ColorProfile::TrueColor),
+        )
+        .unwrap();
+        let colored = String::from_utf8(colored).unwrap();
+        assert!(
+            colored.contains("\x1b[38;2;224;96;108m⚠ -0.00 USDC to "),
+            "{colored}"
+        );
+        assert!(
+            colored.contains("\x1b[38;2;218;146;74m-0.001 ETH to "),
+            "{colored}"
         );
     }
 
@@ -558,9 +802,17 @@ mod tests {
                 contracts: Vec::new(),
             };
             let mut output = Vec::new();
-            write_status(&mut output, &snapshot, &BTreeMap::new(), &[], 1_000).unwrap();
+            write_status(
+                &mut output,
+                &snapshot,
+                &BTreeMap::new(),
+                &[],
+                1_000,
+                CliStyle::plain(),
+            )
+            .unwrap();
             let output = String::from_utf8(output).unwrap();
-            output.lines().nth(1).unwrap().to_owned()
+            output.lines().nth(2).unwrap().to_owned()
         };
         for hostile in [
             "evil\u{1b}[2J.eth",
@@ -578,7 +830,7 @@ mod tests {
             "choseong\u{115f}.eth",
             "tag\u{e0041}.eth",
         ] {
-            assert_eq!(line(hostile), format!("{BOB}   ? ETH"), "{hostile:?}");
+            assert_eq!(line(hostile), format!("{BOB}"), "{hostile:?}");
         }
         for shown in [
             "ñandú.eth",
@@ -586,7 +838,7 @@ mod tests {
             "❤\u{fe0f}.eth",
             "名前.eth",
         ] {
-            assert_eq!(line(shown), format!("{BOB} {shown}   ? ETH"));
+            assert_eq!(line(shown), format!("{BOB} {shown}"));
         }
     }
 
@@ -615,13 +867,16 @@ mod tests {
             &BTreeMap::new(),
             Network::Mainnet.spec().tokens,
             1_000,
+            CliStyle::plain(),
         )
         .unwrap();
         assert_eq!(
             String::from_utf8(output).unwrap(),
             format!(
-                "mainnet head 21000000 (saved 0s ago, not re-verified)\n\
-                 {ALICE}   1.00 ETH   ? USDC   1.50 WBTC\n"
+                "mainnet head 21,000,000 (saved 0 s ago, not re-verified)\n\
+                 \n\
+                 {ALICE}\n\
+                 \x20 1.00 ETH   ? USDC   1.50 WBTC\n"
             )
         );
     }
@@ -648,11 +903,20 @@ mod tests {
             ],
         };
         let mut output = Vec::new();
-        write_status(&mut output, &snapshot, &BTreeMap::new(), &[], 1_000).unwrap();
+        write_status(
+            &mut output,
+            &snapshot,
+            &BTreeMap::new(),
+            &[],
+            1_000,
+            CliStyle::plain(),
+        )
+        .unwrap();
         assert_eq!(
             String::from_utf8(output).unwrap(),
             format!(
-                "sepolia head 7 (saved 0s ago, not re-verified)\n\
+                "sepolia head 7 (saved 0 s ago, not re-verified)\n\
+                 \n\
                  contracts\n\
                  {ALICE}\n\
                  \x20 0x1 = 0x2a\n\
@@ -847,12 +1111,5 @@ mod tests {
             run::config(&path, flag.is_some()).unwrap(),
             Config::default()
         );
-    }
-
-    #[test]
-    fn age_uses_largest_whole_unit() {
-        let shown = [0, 59, 60, 3_599, 3_600, 86_399, 86_400, 200_000]
-            .map(|seconds| Age(seconds).to_string());
-        assert_eq!(shown, ["0s", "59s", "1m", "59m", "1h", "23h", "1d", "2d"]);
     }
 }

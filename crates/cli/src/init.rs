@@ -13,6 +13,7 @@ use alloy_primitives::Address;
 use chibi_node::disk::{Lock, Reset};
 use chibi_node::{Disk, Network};
 use clap::Args;
+use inquire::ui::{Attributes, Color, ErrorMessageRenderConfig, RenderConfig, StyleSheet, Styled};
 use inquire::validator::Validation;
 use inquire::{Confirm, CustomType, InquireError, Select, Text};
 
@@ -20,6 +21,7 @@ use crate::config::{
     Config, ConfigArgs, DEFAULT_RPC_PORT, InvalidConfig, InvalidRpcHost, RpcHost, absolute_path,
     parse_address, process_env,
 };
+use crate::style::{CliStyle, ColorProfile};
 
 /// How long the port check waits for a listener to accept.
 const PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
@@ -96,14 +98,18 @@ trait Ask {
 /// Writes the config at `path`. `config_flag` is the `--config` the user passed, repeated in
 /// the commands the final message suggests.
 pub fn init(args: InitArgs, path: &Path, config_flag: Option<&Path>) -> eyre::Result<()> {
-    let config = if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        collect(&mut Screens, args, path)?
+    let (config, style) = if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        let profile = ColorProfile::detect_cli(io::stdout().is_terminal(), process_env);
+        let style = CliStyle::new(profile);
+        let mut screens = Screens::new(profile, style);
+        screens.intro()?;
+        (collect(&mut screens, args, path)?, style)
     } else {
         let mut lines = Lines {
             input: io::stdin().lock(),
             output: io::stdout().lock(),
         };
-        collect(&mut lines, args, path)?
+        (collect(&mut lines, args, path)?, CliStyle::plain())
     };
     let mut output = io::stdout().lock();
     match config {
@@ -115,9 +121,17 @@ pub fn init(args: InitArgs, path: &Path, config_flag: Option<&Path>) -> eyre::Re
                 &carried,
                 config_flag,
                 process_env,
+                style,
             )?;
         }
-        None => writeln!(output, "kept the existing config at {}", path.display())?,
+        None => writeln!(
+            output,
+            "{}",
+            style.muted(format_args!(
+                "kept the existing config at {}",
+                path.display()
+            ))
+        )?,
     }
     Ok(())
 }
@@ -132,6 +146,7 @@ fn apply<W: Write>(
     carried: &Carried,
     config_flag: Option<&Path>,
     env: impl Fn(&str) -> Option<OsString>,
+    style: CliStyle,
 ) -> eyre::Result<()> {
     let dir = config.network_dir(config.network, env)?;
     if let Some(holder) = Disk::running(&dir)? {
@@ -152,9 +167,9 @@ fn apply<W: Write>(
         )
     })?;
     if let Some(reset) = reset {
-        write_reset(output, config.network, &dir, reset)?;
+        write_reset(output, config.network, &dir, reset, style)?;
     }
-    write_next_steps(output, path, config, carried, config_flag)?;
+    write_next_steps(output, path, config, carried, config_flag, style)?;
     Ok(())
 }
 
@@ -163,6 +178,7 @@ fn write_reset<W: Write>(
     network: Network,
     dir: &Path,
     reset: Reset,
+    style: CliStyle,
 ) -> io::Result<()> {
     let count = |n: usize, noun: &str| {
         if n == 1 {
@@ -173,11 +189,24 @@ fn write_reset<W: Write>(
     };
     writeln!(
         output,
-        "reset the saved {network} state in {}: deleted {}, {} and {}; kept remembered state peers, the light-client checkpoint and devp2p.key",
-        dir.join("chibi.db").display(),
+        "{}",
+        style.warning(format_args!(
+            "reset the saved {network} state in {}",
+            dir.join("chibi.db").display()
+        ))
+    )?;
+    writeln!(
+        output,
+        "  {} {}, {}, {}",
+        style.warning("Deleted:"),
         count(reset.snapshot, "snapshot"),
         count(reset.outbox, "pending transaction"),
         count(reset.keys, "learned key"),
+    )?;
+    writeln!(
+        output,
+        "  {} remembered state peers, light-client checkpoint, devp2p.key",
+        style.muted("Kept:"),
     )
 }
 
@@ -247,17 +276,92 @@ fn collect<A: Ask>(
     Ok(Some((config, carried)))
 }
 
+/// Builds a cat-harmonized `inquire` render config for `profile`, or `RenderConfig::empty()`
+/// under [`ColorProfile::Plain`] so `NO_COLOR` stays strictly ANSI-free.
+fn inquire_render_config(profile: ColorProfile) -> RenderConfig<'static> {
+    let (brand, fur, sage, coral, muted) = match profile {
+        ColorProfile::Plain => return RenderConfig::empty(),
+        ColorProfile::TrueColor => (
+            Color::rgb(232, 138, 56),
+            Color::rgb(244, 162, 89),
+            Color::rgb(88, 176, 122),
+            Color::rgb(224, 96, 108),
+            Color::rgb(140, 124, 112),
+        ),
+        ColorProfile::Ansi16 => (
+            Color::DarkYellow,
+            Color::DarkYellow,
+            Color::DarkGreen,
+            Color::DarkRed,
+            Color::DarkGrey,
+        ),
+    };
+    RenderConfig::empty()
+        .with_prompt_prefix(Styled::new("?").with_fg(brand).with_attr(Attributes::BOLD))
+        .with_answered_prompt_prefix(Styled::new("?").with_fg(sage))
+        .with_highlighted_option_prefix(Styled::new("▸").with_fg(brand).with_attr(Attributes::BOLD))
+        .with_selected_option(Some(
+            StyleSheet::new().with_fg(fur).with_attr(Attributes::BOLD),
+        ))
+        .with_answer(StyleSheet::new().with_fg(sage))
+        .with_help_message(StyleSheet::new().with_fg(muted))
+        .with_default_value(StyleSheet::new().with_fg(muted))
+        .with_canceled_prompt_indicator(Styled::new("<canceled>").with_fg(coral))
+        .with_error_message(
+            ErrorMessageRenderConfig::empty()
+                .with_prefix(Styled::new("!").with_fg(coral).with_attr(Attributes::BOLD))
+                .with_message(StyleSheet::new().with_fg(coral)),
+        )
+}
+
+/// Help line for the interactive watch-only address loop, echoing how many addresses have been
+/// added so far.
+fn watch_address_help(added: usize) -> String {
+    match added {
+        0 => "0x followed by 40 hex digits, or Enter for none".to_owned(),
+        1 => "1 address added · enter another, or Enter to finish".to_owned(),
+        n => format!("{n} addresses added · enter another, or Enter to finish"),
+    }
+}
+
 /// Interactive terminal screens.
-struct Screens;
+struct Screens {
+    render: RenderConfig<'static>,
+    style: CliStyle,
+}
+
+impl Screens {
+    fn new(profile: ColorProfile, style: CliStyle) -> Self {
+        Self {
+            render: inquire_render_config(profile),
+            style,
+        }
+    }
+
+    fn intro(&self) -> io::Result<()> {
+        let mut out = io::stdout().lock();
+        writeln!(
+            out,
+            "{} {}",
+            self.style.brand("chibi init"),
+            self.style
+                .muted("· configure your local verifying Ethereum node"),
+        )
+    }
+}
 
 impl Ask for Screens {
     fn overwrite(&mut self, path: &Path) -> Result<bool, InitError> {
         let question = format!("{} already exists. Overwrite it?", path.display());
-        Ok(Confirm::new(&question).with_default(false).prompt()?)
+        Ok(Confirm::new(&question)
+            .with_render_config(self.render)
+            .with_default(false)
+            .prompt()?)
     }
 
     fn history(&mut self, default: bool) -> Result<bool, InitError> {
         Ok(Confirm::new(HISTORY_QUESTION)
+            .with_render_config(self.render)
             .with_default(default)
             .prompt()?)
     }
@@ -268,6 +372,7 @@ impl Ask for Screens {
             .position(|network| *network == Network::default())
             .unwrap_or(0);
         Ok(Select::new("Network", Network::ALL.to_vec())
+            .with_render_config(self.render)
             .with_starting_cursor(default)
             .prompt()?)
     }
@@ -276,13 +381,10 @@ impl Ask for Screens {
         let mut addresses = Vec::new();
         loop {
             let taken = addresses.clone();
-            let help = if addresses.is_empty() {
-                "0x followed by 40 hex digits, or Enter for none"
-            } else {
-                "another address, or Enter to finish"
-            };
+            let help = watch_address_help(addresses.len());
             let answer = Text::new("Watch-only address")
-                .with_help_message(help)
+                .with_render_config(self.render)
+                .with_help_message(&help)
                 .with_validator(move |text: &str| {
                     Ok(match address_answer(text.trim(), &taken) {
                         AddressAnswer::Retry(message) => Validation::Invalid(message.into()),
@@ -301,6 +403,7 @@ impl Ask for Screens {
     fn rpc_host(&mut self) -> Result<RpcHost, InitError> {
         let default = RpcHost::default().to_string();
         let answer = Text::new("RPC host")
+            .with_render_config(self.render)
             .with_default(&default)
             .with_help_message("IP address or domain your wallet uses to reach chibi")
             .with_validator(|text: &str| {
@@ -316,6 +419,7 @@ impl Ask for Screens {
     fn rpc_port(&mut self, host: &RpcHost) -> Result<NonZeroU16, InitError> {
         loop {
             let port = CustomType::<NonZeroU16>::new("RPC port")
+                .with_render_config(self.render)
                 .with_default(DEFAULT_RPC_PORT)
                 .with_error_message("Enter a port from 1 to 65535")
                 .prompt()?;
@@ -323,7 +427,11 @@ impl Ask for Screens {
                 return Ok(port);
             }
             let question = format!("Something already listens on port {port}. Use it anyway?");
-            if Confirm::new(&question).with_default(false).prompt()? {
+            if Confirm::new(&question)
+                .with_render_config(self.render)
+                .with_default(false)
+                .prompt()?
+            {
                 return Ok(port);
             }
         }
@@ -529,20 +637,27 @@ fn write_next_steps<W: Write>(
     config: &Config,
     carried: &Carried,
     config_flag: Option<&Path>,
+    style: CliStyle,
 ) -> io::Result<()> {
     let count = config.addresses.len();
     let plural = if count == 1 { "" } else { "es" };
     writeln!(
         output,
-        "wrote {} ({}, {count} address{plural})",
-        path.display(),
-        config.network
+        "{}",
+        style.verified(format_args!(
+            "wrote {} ({}, {count} address{plural})",
+            path.display(),
+            config.network
+        ))
     )?;
     if let Some(dir) = &carried.data_dir {
         writeln!(
             output,
-            "kept data_dir = {} from the existing config",
-            dir.display()
+            "{}",
+            style.muted(format_args!(
+                "kept data_dir = {} from the existing config",
+                dir.display()
+            ))
         )?;
     }
     if carried.contracts > 0 {
@@ -553,28 +668,36 @@ fn write_next_steps<W: Write>(
         };
         writeln!(
             output,
-            "kept {} [[contracts]] {entries} from the existing config",
-            carried.contracts
+            "{}",
+            style.muted(format_args!(
+                "kept {} [[contracts]] {entries} from the existing config",
+                carried.contracts
+            ))
         )?;
     }
     let flag = config_flag
         .map(|path| format!(" --config {}", path.display()))
         .unwrap_or_default();
     writeln!(output)?;
-    writeln!(output, "Next steps:")?;
+    writeln!(output, "{}", style.bold("Next steps:"))?;
     writeln!(
         output,
-        "  1. Start chibi with `chibi node{flag}` (foreground) or `chibi node -b{flag}` (background)."
+        "  1. Start chibi with `{}`, `{}` (foreground), or `{}` (background).",
+        style.bold(format_args!("chibi wallet{flag}")),
+        style.bold(format_args!("chibi node{flag}")),
+        style.bold(format_args!("chibi node -b{flag}")),
     )?;
     writeln!(
         output,
-        "  2. In your wallet, add a custom network with RPC URL {} and chain id {}.",
-        config.rpc_url(),
+        "  2. In your browser wallet, add a custom network with RPC URL {} and chain id {}.",
+        style.info(config.rpc_url()),
         config.network.spec().chain_id()
     )?;
     writeln!(
         output,
-        "  3. Check on it with `chibi status{flag}`; stop it with `chibi stop{flag}`."
+        "  3. Check on it with `{}`; stop it with `{}`.",
+        style.bold(format_args!("chibi status{flag}")),
+        style.bold(format_args!("chibi stop{flag}")),
     )
 }
 
@@ -652,6 +775,7 @@ mod tests {
                 &Carried::default(),
                 None,
                 |_| None,
+                CliStyle::plain(),
             )
             .map(|()| String::from_utf8(output).unwrap())
         };
@@ -676,9 +800,9 @@ mod tests {
         let output = write(&config).unwrap();
         assert!(
             output.starts_with(&format!(
-                "reset the saved mainnet state in {}: deleted 1 snapshot, 0 pending transactions \
-                 and 1 learned key; kept remembered state peers, the light-client checkpoint \
-                 and devp2p.key\n\
+                "reset the saved mainnet state in {}\n\
+                 \x20 Deleted: 1 snapshot, 0 pending transactions, 1 learned key\n\
+                 \x20 Kept: remembered state peers, light-client checkpoint, devp2p.key\n\
                  wrote {} (mainnet, 1 address)\n",
                 network_dir.join("chibi.db").display(),
                 path.display()
@@ -723,6 +847,7 @@ mod tests {
             &Carried::default(),
             None,
             |_| None,
+            CliStyle::plain(),
         );
         assert!(written.is_err());
         assert!(output.is_empty(), "{}", String::from_utf8_lossy(&output));
@@ -770,6 +895,7 @@ mod tests {
                 &Carried::default(),
                 None,
                 |_| None,
+                CliStyle::plain(),
             )
             .unwrap();
             assert_eq!(probe.node_could_start, Some(false), "{data_dir}");
@@ -869,7 +995,15 @@ mod tests {
             .unwrap();
         assert_eq!(config, Config::new(Network::Sepolia, Vec::new()));
         let mut output = Vec::new();
-        write_next_steps(&mut output, &path, &config, &Carried::default(), None).unwrap();
+        write_next_steps(
+            &mut output,
+            &path,
+            &config,
+            &Carried::default(),
+            None,
+            CliStyle::plain(),
+        )
+        .unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(
             output.starts_with(&format!(
@@ -1200,7 +1334,15 @@ mod tests {
             }
         );
         let mut output = Vec::new();
-        write_next_steps(&mut output, &path, &config, &carried, None).unwrap();
+        write_next_steps(
+            &mut output,
+            &path,
+            &config,
+            &carried,
+            None,
+            CliStyle::plain(),
+        )
+        .unwrap();
         let output = String::from_utf8(output).unwrap();
         assert_eq!(
             output,
@@ -1210,8 +1352,8 @@ mod tests {
                  kept 1 [[contracts]] entry from the existing config\n\
                  \n\
                  Next steps:\n\
-                 \x20 1. Start chibi with `chibi node` (foreground) or `chibi node -b` (background).\n\
-                 \x20 2. In your wallet, add a custom network with RPC URL http://127.0.0.1:8545 and chain id 11155111.\n\
+                 \x20 1. Start chibi with `chibi wallet`, `chibi node` (foreground), or `chibi node -b` (background).\n\
+                 \x20 2. In your browser wallet, add a custom network with RPC URL http://127.0.0.1:8545 and chain id 11155111.\n\
                  \x20 3. Check on it with `chibi status`; stop it with `chibi stop`.\n",
                 path.display(),
                 old_dir.display()
@@ -1249,6 +1391,7 @@ mod tests {
             &config,
             &Carried::default(),
             None,
+            CliStyle::plain(),
         )
         .unwrap();
         assert_eq!(
@@ -1256,8 +1399,8 @@ mod tests {
             "wrote /cfg/config.toml (sepolia, 1 address)\n\
              \n\
              Next steps:\n\
-             \x20 1. Start chibi with `chibi node` (foreground) or `chibi node -b` (background).\n\
-             \x20 2. In your wallet, add a custom network with RPC URL http://chibi.local:8745 and chain id 11155111.\n\
+             \x20 1. Start chibi with `chibi wallet`, `chibi node` (foreground), or `chibi node -b` (background).\n\
+             \x20 2. In your browser wallet, add a custom network with RPC URL http://chibi.local:8745 and chain id 11155111.\n\
              \x20 3. Check on it with `chibi status`; stop it with `chibi stop`.\n"
         );
     }
@@ -1273,6 +1416,7 @@ mod tests {
             &config,
             &Carried::default(),
             Some(custom),
+            CliStyle::plain(),
         )
         .unwrap();
         let output = String::from_utf8(output).unwrap();
@@ -1281,9 +1425,123 @@ mod tests {
             "wrote /tmp/c.toml (mainnet, 2 addresses)\n\
              \n\
              Next steps:\n\
-             \x20 1. Start chibi with `chibi node --config /tmp/c.toml` (foreground) or `chibi node -b --config /tmp/c.toml` (background).\n\
-             \x20 2. In your wallet, add a custom network with RPC URL http://127.0.0.1:8545 and chain id 1.\n\
+             \x20 1. Start chibi with `chibi wallet --config /tmp/c.toml`, `chibi node --config /tmp/c.toml` (foreground), or `chibi node -b --config /tmp/c.toml` (background).\n\
+             \x20 2. In your browser wallet, add a custom network with RPC URL http://127.0.0.1:8545 and chain id 1.\n\
              \x20 3. Check on it with `chibi status --config /tmp/c.toml`; stop it with `chibi stop --config /tmp/c.toml`.\n"
+        );
+    }
+
+    #[test]
+    fn inquire_render_config_is_empty_for_plain_and_themed_for_color() {
+        let plain = inquire_render_config(ColorProfile::Plain);
+        assert!(plain.prompt_prefix.style.is_empty());
+        assert!(plain.answered_prompt_prefix.style.is_empty());
+        assert!(plain.answer.is_empty());
+        assert!(plain.help_message.is_empty());
+        assert!(plain.selected_option.is_none());
+        assert!(plain.error_message.message.is_empty());
+
+        let tc = inquire_render_config(ColorProfile::TrueColor);
+        assert_eq!(tc.prompt_prefix.content, "?");
+        assert_eq!(
+            tc.prompt_prefix.style.fg,
+            Some(inquire::ui::Color::rgb(232, 138, 56))
+        );
+        assert_eq!(tc.highlighted_option_prefix.content, "▸");
+        assert_eq!(tc.answer.fg, Some(inquire::ui::Color::rgb(88, 176, 122)));
+        assert_eq!(
+            tc.error_message.message.fg,
+            Some(inquire::ui::Color::rgb(224, 96, 108))
+        );
+
+        let ansi = inquire_render_config(ColorProfile::Ansi16);
+        assert_eq!(
+            ansi.prompt_prefix.style.fg,
+            Some(inquire::ui::Color::DarkYellow)
+        );
+        assert_eq!(ansi.answer.fg, Some(inquire::ui::Color::DarkGreen));
+        assert_eq!(
+            ansi.error_message.message.fg,
+            Some(inquire::ui::Color::DarkRed)
+        );
+    }
+
+    #[test]
+    fn write_reset_and_next_steps_emit_zero_ansi_in_plain_and_style_in_color() {
+        let mut plain = Vec::new();
+        let reset = Reset {
+            snapshot: 1,
+            outbox: 2,
+            keys: 0,
+        };
+        write_reset(
+            &mut plain,
+            Network::Sepolia,
+            Path::new("/data/sepolia"),
+            reset,
+            CliStyle::plain(),
+        )
+        .unwrap();
+        let plain = String::from_utf8(plain).unwrap();
+        assert!(!plain.contains('\x1b'), "{plain:?}");
+        assert_eq!(
+            plain,
+            "reset the saved sepolia state in /data/sepolia/chibi.db\n\
+             \x20 Deleted: 1 snapshot, 2 pending transactions, 0 learned keys\n\
+             \x20 Kept: remembered state peers, light-client checkpoint, devp2p.key\n"
+        );
+
+        let mut colored = Vec::new();
+        write_reset(
+            &mut colored,
+            Network::Sepolia,
+            Path::new("/data/sepolia"),
+            reset,
+            CliStyle::new(ColorProfile::TrueColor),
+        )
+        .unwrap();
+        let colored = String::from_utf8(colored).unwrap();
+        assert!(
+            colored.contains("\x1b[38;2;219;166;56mDeleted:\x1b[0m"),
+            "{colored:?}"
+        );
+        assert!(colored.contains("\x1b[2mKept:\x1b[0m"), "{colored:?}");
+
+        let mut styled_steps = Vec::new();
+        let config = Config::new(Network::Sepolia, vec![ALICE]);
+        write_next_steps(
+            &mut styled_steps,
+            Path::new("/cfg/config.toml"),
+            &config,
+            &Carried::default(),
+            None,
+            CliStyle::new(ColorProfile::TrueColor),
+        )
+        .unwrap();
+        let styled_steps = String::from_utf8(styled_steps).unwrap();
+        assert!(
+            styled_steps.contains("\x1b[1mchibi wallet\x1b[0m"),
+            "{styled_steps:?}"
+        );
+        assert!(
+            styled_steps.contains("\x1b[38;2;126;168;224mhttp://127.0.0.1:8545\x1b[0m"),
+            "{styled_steps:?}"
+        );
+    }
+
+    #[test]
+    fn watch_address_help_tracks_added_count() {
+        assert_eq!(
+            watch_address_help(0),
+            "0x followed by 40 hex digits, or Enter for none"
+        );
+        assert_eq!(
+            watch_address_help(1),
+            "1 address added · enter another, or Enter to finish"
+        );
+        assert_eq!(
+            watch_address_help(3),
+            "3 addresses added · enter another, or Enter to finish"
         );
     }
 }

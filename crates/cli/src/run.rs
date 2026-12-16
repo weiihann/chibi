@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, IsTerminal};
 use std::net::TcpListener;
 use std::num::NonZeroU16;
 use std::os::unix::process::CommandExt;
@@ -28,6 +28,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::config::{Config, ConfigArgs, RpcHost, absolute_path, process_env};
 use crate::rpc::{self, RpcConfig};
+use crate::style::{CliStyle, ColorProfile};
 use crate::tui::{self, LogBuffer, Wallet, transfer};
 
 /// The background chibi's log, in its data directory.
@@ -159,14 +160,22 @@ pub fn tui_wallet(config: &Config) -> eyre::Result<Wallet> {
     }
 }
 
+/// Whether `chibi node`'s tracing subscriber should emit ANSI colour escapes.
+///
+/// Detached background logs, piped stdout, and `NO_COLOR` / `TERM=dumb` stay strictly plain.
+fn tracing_ansi(detached: bool, is_tty: bool, env: impl Fn(&str) -> Option<OsString>) -> bool {
+    !detached && ColorProfile::detect_cli(is_tty, env) != ColorProfile::Plain
+}
+
 /// Runs chibi until Ctrl-C or SIGTERM, or starts it in the background with `--background`.
 /// `path` is absolute; `config_flag` is the config the user named, which must exist, repeated
 /// in hints and passed to the background child.
 pub fn node(args: &NodeArgs, path: &Path, config_flag: Option<&Path>) -> eyre::Result<()> {
+    let stdout_tty = io::stdout().is_terminal();
     if !args.background {
         tracing_subscriber::fmt()
             .with_env_filter(env_filter())
-            .with_ansi(!args.detached)
+            .with_ansi(tracing_ansi(args.detached, stdout_tty, process_env))
             .init();
     }
     let config = load(path, config_flag.is_some(), &args.overrides)?;
@@ -176,10 +185,15 @@ pub fn node(args: &NodeArgs, path: &Path, config_flag: Option<&Path>) -> eyre::R
     }
     let served = Served::bind(&config)?;
     let node_config = config.node_config(data_dir);
+    let style = if args.detached {
+        CliStyle::plain()
+    } else {
+        CliStyle::new(ColorProfile::detect_cli(stdout_tty, process_env))
+    };
     let runtime = tokio::runtime::Runtime::new()?;
     let result = runtime.block_on(async {
         let progress = watch::Sender::new(STARTING);
-        tokio::spawn(greet_state_peer(progress.subscribe()));
+        tokio::spawn(greet_state_peer(progress.subscribe(), style));
         serve(
             node_config,
             served,
@@ -326,22 +340,34 @@ async fn report(node: Node) -> Infallible {
 }
 
 /// Prints the cat that greets the first state peer, off the startup path.
-async fn greet_state_peer(mut progress: watch::Receiver<Startup>) {
+async fn greet_state_peer(mut progress: watch::Receiver<Startup>, style: CliStyle) {
     let found = progress
         .wait_for(|startup| !matches!(startup, Startup::Waiting { .. }))
         .await;
     if found.is_ok() {
-        tokio::task::spawn_blocking(|| {
-            if let Err(err) = found_state_peer(&mut io::stdout().lock()) {
+        tokio::task::spawn_blocking(move || {
+            if let Err(err) = found_state_peer(&mut io::stdout().lock(), style) {
                 warn!(%err, "cannot print to stdout");
             }
         });
     }
 }
 
-/// Writes the cat that greets the first state peer.
-fn found_state_peer(out: &mut impl io::Write) -> io::Result<()> {
-    out.write_all(FOUND_STATE_PEER.as_bytes())?;
+/// Writes the cat that greets the first state peer, warm-tinted when `style` allows colour.
+fn found_state_peer(out: &mut impl io::Write, style: CliStyle) -> io::Result<()> {
+    if style.is_plain() {
+        out.write_all(FOUND_STATE_PEER.as_bytes())?;
+    } else {
+        writeln!(out, "{}", style.brand("  /\\_/\\"))?;
+        writeln!(
+            out,
+            "{}  {}",
+            style.brand(" ( o.o )"),
+            style.verified("found a state peer"),
+        )?;
+        writeln!(out, "{}", style.brand("  > ^ <"))?;
+        writeln!(out, "{}", style.brand(" (\")_(\")"))?;
+    }
     out.flush()
 }
 
@@ -866,7 +892,7 @@ mod tests {
     #[test]
     fn the_first_state_peer_prints_a_plain_ascii_cat() {
         let mut out = Vec::new();
-        found_state_peer(&mut out).unwrap();
+        found_state_peer(&mut out, CliStyle::plain()).unwrap();
         let printed = String::from_utf8(out).unwrap();
         assert_eq!(
             printed,
@@ -878,7 +904,77 @@ mod tests {
             )
         );
         assert!(printed.is_ascii());
+        assert!(!printed.contains('\x1b'));
         assert!(printed.lines().all(|line| line == line.trim_end()));
+    }
+
+    #[test]
+    fn the_first_state_peer_tints_the_cat_only_when_color_is_enabled() {
+        let mut tc = Vec::new();
+        found_state_peer(&mut tc, CliStyle::new(ColorProfile::TrueColor)).unwrap();
+        let tc = String::from_utf8(tc).unwrap();
+        assert!(
+            tc.contains("\x1b[1;38;2;232;138;56m  /\\_/\\\x1b[0m"),
+            "{tc:?}"
+        );
+        assert!(
+            tc.contains("\x1b[38;2;88;176;122mfound a state peer\x1b[0m"),
+            "{tc:?}"
+        );
+
+        let mut ansi = Vec::new();
+        found_state_peer(&mut ansi, CliStyle::new(ColorProfile::Ansi16)).unwrap();
+        let ansi = String::from_utf8(ansi).unwrap();
+        assert!(ansi.contains("\x1b[1;33m  /\\_/\\\x1b[0m"), "{ansi:?}");
+        assert!(
+            ansi.contains("\x1b[32mfound a state peer\x1b[0m"),
+            "{ansi:?}"
+        );
+    }
+
+    #[test]
+    fn tracing_ansi_disables_escapes_for_detached_pipes_and_no_color() {
+        let env_of = |colorterm: Option<&'static str>,
+                      no_color: Option<&'static str>,
+                      term: Option<&'static str>| {
+            move |key: &str| match key {
+                "COLORTERM" => colorterm.map(OsString::from),
+                "NO_COLOR" => no_color.map(OsString::from),
+                "TERM" => term.map(OsString::from),
+                _ => None,
+            }
+        };
+        assert!(!tracing_ansi(
+            true,
+            true,
+            env_of(Some("truecolor"), None, None)
+        ));
+        assert!(!tracing_ansi(
+            false,
+            false,
+            env_of(Some("truecolor"), None, None)
+        ));
+        assert!(!tracing_ansi(
+            false,
+            true,
+            env_of(Some("truecolor"), Some("1"), None)
+        ));
+        assert!(!tracing_ansi(
+            false,
+            true,
+            env_of(Some("truecolor"), Some(""), None)
+        ));
+        assert!(!tracing_ansi(
+            false,
+            true,
+            env_of(Some("truecolor"), None, Some("dumb"))
+        ));
+        assert!(tracing_ansi(
+            false,
+            true,
+            env_of(Some("truecolor"), None, Some("xterm-256color"))
+        ));
+        assert!(tracing_ansi(false, true, env_of(None, None, None)));
     }
 
     #[test]
