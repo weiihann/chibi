@@ -75,7 +75,7 @@ cargo install --locked --git https://github.com/weiihann/chibi chibi
 ## Trust model
 
 - **Proven:** every account, balance, nonce, code, storage value and receipt is checked against a header whose hash the light client verified. A lying peer can stall chibi but cannot make it serve a wrong value.
-- **Trusted:** the Ethereum sync committee, read through a beacon API (`beacon_url`, with a public default). On the first run a public checkpoint service picks the starting checkpoint unless you set `checkpoint`.
+- **Trusted:** the Ethereum sync committee, read through a beacon API (`beacon_url`, with a public default). On the first run, and after 14 days or more without running chibi, a public checkpoint service picks the starting checkpoint unless you set `checkpoint`.
 - **Seen by peers:** the peers that serve proofs see which accounts you query, and the network sees what you send. With account history on, peers also see which blocks chibi fetches receipts for, the blocks that may involve your accounts. Add your own node to `trusted_peers` with `trusted_only = true` to keep queries private.
 
 ## Status

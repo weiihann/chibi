@@ -141,7 +141,7 @@ impl FromStr for Network {
 #[error("unknown network {0:?}; expected sepolia, hoodi or mainnet")]
 pub struct UnknownNetwork(pub String);
 
-/// Where chibi fetches a first-run weak-subjectivity checkpoint for a network.
+/// Where chibi fetches a weak-subjectivity checkpoint for a network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Checkpoints {
     /// The community-maintained checkpoint-sync directory helios fetches.
@@ -164,7 +164,8 @@ pub struct NetworkSpec {
     /// Default beacon REST endpoint. It can stall the light client but cannot make it accept a
     /// wrong header.
     pub default_beacon: &'static str,
-    /// Where a first run fetches a weak-subjectivity checkpoint when none is saved or passed.
+    /// Where a start fetches a weak-subjectivity checkpoint when none is passed and no recent
+    /// one is saved.
     pub checkpoints: Checkpoints,
     /// devp2p boot nodes.
     pub boot_nodes: Vec<NodeRecord>,

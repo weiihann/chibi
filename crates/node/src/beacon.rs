@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use alloy_primitives::B256;
 use chibi_core::TrustedHash;
@@ -46,6 +47,11 @@ fn light_client_config(spec: &NetworkSpec) -> Config {
         base.forks.gloas.epoch = elapsed / (SLOTS_PER_EPOCH * SLOT_SECONDS);
     }
     Config::from(base)
+}
+
+/// The age at which helios refuses a checkpoint: the network's weak-subjectivity limit.
+pub(crate) fn max_checkpoint_age(spec: &NetworkSpec) -> Duration {
+    Duration::from_secs(spec.helios.to_base_config().max_checkpoint_age)
 }
 
 /// Where and how the light client syncs.
@@ -166,9 +172,8 @@ impl std::fmt::Debug for Beacon {
 /// The newest finalized beacon block root that most of the network's checkpoint-sync services
 /// agree on.
 ///
-/// This trusts those services for weak subjectivity. It suits a first run, when helios has no
-/// saved checkpoint and its shipped default is too old; pass the result as
-/// [`BeaconConfig::checkpoint`].
+/// This trusts those services for weak subjectivity. It suits a start with no saved checkpoint
+/// recent enough to resume from; pass the result as [`BeaconConfig::checkpoint`].
 pub async fn community_checkpoint(spec: &NetworkSpec) -> Result<B256, BeaconError> {
     match spec.checkpoints {
         Checkpoints::Community => {

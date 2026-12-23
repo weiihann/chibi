@@ -82,7 +82,7 @@ const MAX_FEE_HISTORY: u64 = 1024;
 /// Seconds between blocks, for the next block's fee parameters.
 const SLOT_SECONDS: u64 = 12;
 
-/// Tries at fetching a community checkpoint on the first run.
+/// Tries at fetching a community checkpoint.
 const CHECKPOINT_ATTEMPTS: u32 = 4;
 
 /// helios's checkpoint file inside the data directory.
@@ -444,7 +444,7 @@ impl Node<Devp2p> {
         )?;
         beacon.wait_synced().await?;
         if let Some(checkpoint) = checkpoint {
-            remember_checkpoint(&config.data_dir, checkpoint).await?;
+            remember_checkpoint(&spec, &config.data_dir, checkpoint).await?;
         }
         let trusted = wait_latest(&mut heads).await?;
         info!(target: "chibi::node", network = %spec.network, hash = %trusted.hash(), "light client synced");
@@ -519,8 +519,8 @@ async fn wait_for_state_peer(
 }
 
 /// The light-client checkpoint to pass to helios. A user override wins; otherwise helios's
-/// own saved checkpoint (passing none lets helios load it); otherwise, on a first run, the
-/// community checkpoint services.
+/// own saved checkpoint (passing none lets helios load it); otherwise, with no usable one
+/// saved, the community checkpoint services.
 async fn checkpoint(
     spec: &NetworkSpec,
     user: Option<B256>,
@@ -529,7 +529,7 @@ async fn checkpoint(
     if let Some(checkpoint) = user {
         return Ok(Some(checkpoint));
     }
-    if has_saved_checkpoint(data_dir).await {
+    if has_usable_checkpoint(spec, data_dir).await {
         return Ok(None);
     }
     let mut attempt = 1;
@@ -539,7 +539,7 @@ async fn checkpoint(
                 warn!(
                     target: "chibi::node",
                     %checkpoint,
-                    "no saved light-client checkpoint; trusting the community checkpoint services for this first run",
+                    "no recent saved light-client checkpoint; trusting the community checkpoint services for this start",
                 );
                 return Ok(Some(checkpoint));
             }
@@ -553,20 +553,32 @@ async fn checkpoint(
     }
 }
 
-/// Whether helios will load its saved checkpoint. helios rewrites the file in place without
-/// fsync and silently falls back to its shipped default unless it holds exactly 32 bytes.
-async fn has_saved_checkpoint(data_dir: &Path) -> bool {
+/// Whether helios can resume from its saved checkpoint. helios rewrites the file in place
+/// without fsync and silently falls back to its shipped default unless it holds exactly 32
+/// bytes, and it refuses a checkpoint older than its maximum age. The file does not record that
+/// age, so its modification time stands in. A failed sync is not used as the sign of age,
+/// because a beacon server could then make chibi trust the community services at will.
+async fn has_usable_checkpoint(spec: &NetworkSpec, data_dir: &Path) -> bool {
     tokio::fs::metadata(data_dir.join(HELIOS_CHECKPOINT))
         .await
-        .is_ok_and(|meta| meta.len() == CHECKPOINT_BYTES)
+        .is_ok_and(|meta| {
+            meta.len() == CHECKPOINT_BYTES
+                && meta.modified().is_ok_and(|saved| {
+                    saved.elapsed().unwrap_or_default() < beacon::max_checkpoint_age(spec)
+                })
+        })
 }
 
 /// Saves a checkpoint the light client just synced from, in helios's own file format, unless
-/// helios already saved one. helios writes only checkpoints newer than the one it started
-/// from, so without this a run shorter than a finality update would leave no saved
+/// a usable one is already saved. helios writes only checkpoints newer than the one it started
+/// from, so without this a run shorter than a finality update would leave no usable
 /// checkpoint and every start would fall back to the community services.
-async fn remember_checkpoint(data_dir: &Path, checkpoint: B256) -> Result<(), NodeError> {
-    if has_saved_checkpoint(data_dir).await {
+async fn remember_checkpoint(
+    spec: &NetworkSpec,
+    data_dir: &Path,
+    checkpoint: B256,
+) -> Result<(), NodeError> {
+    if has_usable_checkpoint(spec, data_dir).await {
         return Ok(());
     }
     let path = data_dir.join(HELIOS_CHECKPOINT);
@@ -1851,43 +1863,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_32_byte_checkpoint_file_counts_as_saved() {
+    async fn only_a_32_byte_checkpoint_file_is_usable() {
+        let spec = Network::Sepolia.spec();
         let dir = tempfile::tempdir().unwrap();
-        assert!(!has_saved_checkpoint(dir.path()).await);
+        assert!(!has_usable_checkpoint(&spec, dir.path()).await);
         let path = dir.path().join(HELIOS_CHECKPOINT);
-        for (len, saved) in [(0, false), (31, false), (32, true), (33, false)] {
+        for (len, usable) in [(0, false), (31, false), (32, true), (33, false)] {
             std::fs::write(&path, vec![7u8; len]).unwrap();
-            assert_eq!(has_saved_checkpoint(dir.path()).await, saved, "{len} bytes");
+            assert_eq!(
+                has_usable_checkpoint(&spec, dir.path()).await,
+                usable,
+                "{len} bytes"
+            );
         }
         let user = B256::repeat_byte(1);
         assert_eq!(
-            checkpoint(&Network::Sepolia.spec(), Some(user), dir.path())
-                .await
-                .unwrap(),
+            checkpoint(&spec, Some(user), dir.path()).await.unwrap(),
             Some(user)
         );
     }
 
     #[tokio::test]
     async fn a_synced_first_run_checkpoint_is_saved_once_for_later_runs() {
+        let spec = Network::Sepolia.spec();
         let dir = tempfile::tempdir().unwrap();
         let first = B256::repeat_byte(1);
-        remember_checkpoint(dir.path(), first).await.unwrap();
+        remember_checkpoint(&spec, dir.path(), first).await.unwrap();
         assert_eq!(
-            checkpoint(&Network::Sepolia.spec(), None, dir.path())
-                .await
-                .unwrap(),
+            checkpoint(&spec, None, dir.path()).await.unwrap(),
             None,
             "a saved checkpoint means helios loads it and no override is passed"
         );
-        remember_checkpoint(dir.path(), B256::repeat_byte(2))
+        remember_checkpoint(&spec, dir.path(), B256::repeat_byte(2))
             .await
             .unwrap();
         assert_eq!(
             std::fs::read(dir.path().join(HELIOS_CHECKPOINT)).unwrap(),
             first.to_vec(),
-            "a checkpoint helios saved is never replaced"
+            "a usable checkpoint is never replaced"
         );
+    }
+
+    #[tokio::test]
+    async fn a_saved_checkpoint_is_replaced_only_once_it_is_too_old_to_resume_from() {
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        let spec = Network::Sepolia.spec();
+        let old = B256::repeat_byte(1);
+        let synced = B256::repeat_byte(2);
+        for (age, kept) in [(13 * DAY, old), (14 * DAY, synced), (62 * DAY, synced)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(HELIOS_CHECKPOINT);
+            std::fs::write(&path, old).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::now() - age)
+                .unwrap();
+            assert_eq!(
+                has_usable_checkpoint(&spec, dir.path()).await,
+                kept == old,
+                "resuming after {age:?}"
+            );
+            remember_checkpoint(&spec, dir.path(), synced)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), kept.to_vec(), "{age:?}");
+        }
     }
 
     #[test]
